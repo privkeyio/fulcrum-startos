@@ -52,6 +52,11 @@ export const shape = z.looseObject({
   db_mem: iniNumber,
   db_max_open_files: iniNumber,
   max_history: iniNumber,
+  max_clients_per_ip: iniNumber,
+  max_subs_per_ip: iniNumber,
+  max_subs: iniNumber,
+  history_lookup_threads: iniNumber,
+  polltime: iniNumber,
   // On unless the user turns it off: Fulcrum's own default logs client IPs, addresses and txids.
   anon_logs: iniBool,
   banner: z.literal('/data/banner.txt').catch('/data/banner.txt'),

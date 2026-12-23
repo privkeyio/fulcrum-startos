@@ -47,6 +47,16 @@ const dict = {
   'Fulcrum deletes its index and rebuilds it from Bitcoin the next time it starts.': 36,
   'Anonymize Logs': 39,
   "Keep client IP addresses, Bitcoin addresses and transaction IDs out of Fulcrum's logs. On by default; turn it off only while debugging a client.": 40,
+  'Max Clients per IP': 41,
+  'Simultaneous connections allowed from one IP address; 0 removes the limit. Connections from Tor, from other services on this server and from the server itself are exempt.': 42,
+  'Max Subscriptions per IP': 43,
+  'Address and header subscriptions one IP address may hold at once. A server open to the public may want it lower; a wallet with very many addresses may need it higher.': 44,
+  'Max Subscriptions (all clients)': 45,
+  'Address and header subscriptions all clients together may hold, which bounds the memory they can take.': 46,
+  'History Lookup Threads': 47,
+  "Threads that read an address's history from the database. More can help wallets with long histories on a fast drive.": 48,
+  'Bitcoin Poll Interval (seconds)': 49,
+  'How often Fulcrum asks Bitcoin for a new block when no ZMQ notification arrives.': 50,
 } as const
 
 export type I18nKey = keyof typeof dict

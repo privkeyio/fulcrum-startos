@@ -93,6 +93,65 @@ const inputSpec = InputSpec.of({
     min: 1000,
     max: 25_000_000,
   }),
+  max_clients_per_ip: Value.number({
+    name: i18n('Max Clients per IP'),
+    description: i18n(
+      'Simultaneous connections allowed from one IP address; 0 removes the limit. Connections from Tor, from other services on this server and from the server itself are exempt.',
+    ),
+    required: false,
+    default: null,
+    integer: true,
+    min: 0,
+    footnote: `${i18n('Default')}: 12`,
+  }),
+  max_subs_per_ip: Value.number({
+    name: i18n('Max Subscriptions per IP'),
+    description: i18n(
+      'Address and header subscriptions one IP address may hold at once. A server open to the public may want it lower; a wallet with very many addresses may need it higher.',
+    ),
+    required: false,
+    default: null,
+    integer: true,
+    min: 500,
+    max: 1_073_741_823,
+    footnote: `${i18n('Default')}: 75000`,
+  }),
+  max_subs: Value.number({
+    name: i18n('Max Subscriptions (all clients)'),
+    description: i18n(
+      'Address and header subscriptions all clients together may hold, which bounds the memory they can take.',
+    ),
+    required: false,
+    default: null,
+    integer: true,
+    min: 5000,
+    max: 2_147_483_647,
+    footnote: `${i18n('Default')}: 10000000`,
+  }),
+  history_lookup_threads: Value.number({
+    name: i18n('History Lookup Threads'),
+    description: i18n(
+      "Threads that read an address's history from the database. More can help wallets with long histories on a fast drive.",
+    ),
+    required: false,
+    default: null,
+    integer: true,
+    min: 1,
+    max: 64,
+    footnote: `${i18n('Default')}: 8`,
+  }),
+  polltime: Value.number({
+    name: i18n('Bitcoin Poll Interval (seconds)'),
+    description: i18n(
+      'How often Fulcrum asks Bitcoin for a new block when no ZMQ notification arrives.',
+    ),
+    required: false,
+    default: null,
+    integer: false,
+    min: 0.5,
+    max: 30,
+    footnote: `${i18n('Default')}: 2`,
+  }),
 })
 
 export const configure = sdk.Action.withInput(
@@ -121,6 +180,11 @@ export const configure = sdk.Action.withInput(
       db_mem: conf?.db_mem,
       db_max_open_files: conf?.db_max_open_files,
       max_history: conf?.max_history,
+      max_clients_per_ip: conf?.max_clients_per_ip,
+      max_subs_per_ip: conf?.max_subs_per_ip,
+      max_subs: conf?.max_subs,
+      history_lookup_threads: conf?.history_lookup_threads,
+      polltime: conf?.polltime,
     }
   },
   async ({ effects, input }) => {
