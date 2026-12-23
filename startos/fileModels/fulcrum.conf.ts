@@ -21,6 +21,15 @@ const iniNumber = z
   .optional()
   .catch(undefined)
 
+// ini values come back as strings; Fulcrum reads true/false.
+const iniBool = z
+  .union([
+    z.boolean(),
+    z.enum(['true', 'false']).transform((v) => v === 'true'),
+  ])
+  .optional()
+  .catch(undefined)
+
 export const shape = z.looseObject({
   datadir: z.literal('/data').catch('/data'),
   bitcoind: z.string().optional().catch(undefined),
@@ -43,6 +52,8 @@ export const shape = z.looseObject({
   db_mem: iniNumber,
   db_max_open_files: iniNumber,
   max_history: iniNumber,
+  // On unless the user turns it off: Fulcrum's own default logs client IPs, addresses and txids.
+  anon_logs: iniBool,
   banner: z.literal('/data/banner.txt').catch('/data/banner.txt'),
 })
 

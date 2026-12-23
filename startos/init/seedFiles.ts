@@ -8,6 +8,10 @@ export const seedFiles = sdk.setupOnInit(async (effects, kind) => {
     effects,
     kind === 'install' ? { db_mem: defaultDbMem() } : {},
   )
+  // Anonymous logs unless the user chose otherwise, on new installs and existing ones alike.
+  if ((await fulcrumConf.read((c) => c.anon_logs).once()) === undefined) {
+    await fulcrumConf.merge(effects, { anon_logs: true })
+  }
   await storeJson.merge(effects, {})
   if (kind === 'restore') await resetSyncState(effects)
 })

@@ -20,6 +20,13 @@ const inputSpec = InputSpec.of({
     ),
     maxLength: 2000,
   }),
+  anon_logs: Value.toggle({
+    name: i18n('Anonymize Logs'),
+    description: i18n(
+      "Keep client IP addresses, Bitcoin addresses and transaction IDs out of Fulcrum's logs. On by default; turn it off only while debugging a client.",
+    ),
+    default: true,
+  }),
   bitcoind_timeout: Value.number({
     name: i18n('Bitcoin RPC Timeout (seconds)'),
     description: i18n(
@@ -107,6 +114,7 @@ export const configure = sdk.Action.withInput(
     const conf = await fulcrumConf.read().once()
     return {
       banner: (await bannerTxt.read().once()) || undefined,
+      anon_logs: conf?.anon_logs ?? true,
       bitcoind_timeout: conf?.bitcoind_timeout,
       bitcoind_clients: conf?.bitcoind_clients,
       worker_threads: conf?.worker_threads,

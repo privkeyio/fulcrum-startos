@@ -45,6 +45,8 @@ const dict = {
   'Fulcrum and every service that uses it are unavailable for as long as the first index build took, which can be several days. If the logs show input/output errors, check your drive first: a rebuild on a failing drive fails the same way.': 34,
   'Fulcrum is restarting. It deletes its index and rebuilds it from Bitcoin, which can take several days.': 35,
   'Fulcrum deletes its index and rebuilds it from Bitcoin the next time it starts.': 36,
+  'Anonymize Logs': 39,
+  "Keep client IP addresses, Bitcoin addresses and transaction IDs out of Fulcrum's logs. On by default; turn it off only while debugging a client.": 40,
 } as const
 
 export type I18nKey = keyof typeof dict

@@ -41,6 +41,8 @@ export default {
     35: 'Fulcrum se está reiniciando. Elimina su índice y lo reconstruye a partir de Bitcoin, lo que puede tardar varios días.',
     36: 'Fulcrum eliminará su índice y lo reconstruirá a partir de Bitcoin la próxima vez que se inicie.',
     38: 'Convirtiendo las cabeceras de bloque al formato actual...',
+    39: 'Anonimizar registros',
+    40: 'Mantiene fuera de los registros de Fulcrum las direcciones IP de los clientes, las direcciones de Bitcoin y los identificadores de transacción. Activado por defecto; desactívelo solo para depurar un cliente.',
   },
   de_DE: {
     0: 'Fulcrum wird gestartet',
@@ -82,6 +84,8 @@ export default {
     35: 'Fulcrum wird neu gestartet. Es löscht seinen Index und baut ihn aus Bitcoin neu auf, was mehrere Tage dauern kann.',
     36: 'Fulcrum löscht seinen Index beim nächsten Start und baut ihn aus Bitcoin neu auf.',
     38: 'Blockheader werden in das aktuelle Format umgewandelt...',
+    39: 'Protokolle anonymisieren',
+    40: 'Hält Client-IP-Adressen, Bitcoin-Adressen und Transaktions-IDs aus den Protokollen von Fulcrum heraus. Standardmäßig aktiviert; deaktivieren Sie es nur, um einen Client zu debuggen.',
   },
   pl_PL: {
     0: 'Uruchamianie Fulcrum',
@@ -123,6 +127,8 @@ export default {
     35: 'Fulcrum uruchamia się ponownie. Usuwa swój indeks i odbudowuje go z danych Bitcoina, co może potrwać kilka dni.',
     36: 'Fulcrum usunie swój indeks i odbuduje go z danych Bitcoina przy następnym uruchomieniu.',
     38: 'Trwa konwersja nagłówków bloków do bieżącego formatu...',
+    39: 'Anonimizuj logi',
+    40: 'Nie zapisuje w logach Fulcrum adresów IP klientów, adresów Bitcoin ani identyfikatorów transakcji. Domyślnie włączone; wyłącz tylko podczas debugowania klienta.',
   },
   fr_FR: {
     0: 'Démarrage de Fulcrum',
@@ -164,5 +170,7 @@ export default {
     35: 'Fulcrum redémarre. Il supprime son index et le reconstruit à partir de Bitcoin, ce qui peut prendre plusieurs jours.',
     36: 'Fulcrum supprimera son index et le reconstruira à partir de Bitcoin au prochain démarrage.',
     38: 'Conversion des en-têtes de bloc vers le format actuel...',
+    39: 'Anonymiser les journaux',
+    40: 'Garde les adresses IP des clients, les adresses Bitcoin et les identifiants de transaction hors des journaux de Fulcrum. Activé par défaut ; désactivez-le uniquement pour déboguer un client.',
   },
 } satisfies Record<string, LangDict>
