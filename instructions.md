@@ -64,6 +64,16 @@ Run the **Reindex** action if Fulcrum keeps crashing and its logs report a corru
 - When Fulcrum keeps stopping, **Electrum (SSL)** and **Sync Progress** show its last fatal error instead of "starting".
 - If the Bitcoin node behind the `bitcoind` id is now on another chain than the one the index was built on (the other side of the SHA256/BLAKE2b split at block 961640, or another network), you get a notification and both checks say so. Fulcrum cannot use that index; run **Reindex** to build one from this node.
 
+### Import Index Snapshot
+
+Building the index takes days. **Import Index Snapshot** replaces it with a ready-made one instead: give it a magnet link, the https URL of a `.torrent`, or the https URL of a `.tar.zst`, `.tar.gz` or `.tar` archive, together with the archive's SHA-256. Fulcrum restarts, downloads the archive (Sync Progress shows how much is on disk), checks the SHA-256, unpacks and checks it, sets the current index aside and starts on the new one. Once Fulcrum has indexed a block from it, the old index is deleted and you get a notification; if Fulcrum stops before that, the old index is put back. If anything fails earlier you get a notification and the current index is kept; an unfinished download resumes if you run the action again with the same source.
+
+- **Trust:** Fulcrum does not re-verify an imported index. A tampered one could show wrong balances and history to every wallet that uses this server. Only import a snapshot from a publisher you trust, take the SHA-256 from a list they signed, and check that signature yourself.
+- **Compatibility:** the archive must hold a `fulc2_db` directory written by this Fulcrum (BLAKE2b) build or an earlier release of it; an earlier header format is converted on the first start. Links and other special files in it are refused.
+- **Disk:** the archive, the unpacked index and, until Fulcrum has opened the new one, the current index all need room at the same time. When the archive's size is known the import checks there is room before it starts, and it always stops, deleting its files, if less than 10 GB would be left.
+- **Cancel Snapshot Import** stops an import and deletes what it downloaded or unpacked. If the new index is already in place but Fulcrum has not indexed a block from it yet, it puts the previous index back.
+- Pending imports and their downloads are not included in backups. Nothing is imported by default and the package has no built-in source.
+
 ## Limitations
 
 - Peer discovery and network announcement are disabled; this server does not advertise itself to the Electrum peer-to-peer network.

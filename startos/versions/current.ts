@@ -51,6 +51,8 @@ A new Index Tip check fails when the index stays behind Bitcoin without indexing
 
 Fulcrum now tells clients in \`server.features\` at which block the change to BLAKE2b took place, so a wallet or service can check which proof of work this server follows.
 
+A new Import Index Snapshot action replaces the index with a ready-made one, over BitTorrent or https, checked against a SHA-256 you give; the old index is kept until Fulcrum has opened the new one. It has no built-in source; see the instructions before using it.
+
 ## What changed in 2.1.4:0
 
 Builds Fulcrum 2.1.4. Address history lookups now read uncached transaction hashes on a small pool of threads rather than one database read at a time, so a wallet with a long history loads faster.
