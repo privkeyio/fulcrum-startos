@@ -57,7 +57,7 @@ One volume, plus a read-only view of the Bitcoin node's.
 | ------ | ----------- | ------------------------------------------------------------------------- |
 | `main` | `/data`     | `fulcrum.conf`, `banner.txt`, `store.json`, and the RocksDB address index |
 
-Bitcoin's data directory is mounted **read-only** at `/mnt/bitcoind`, which is how Fulcrum reads the RPC cookie — no credential is stored here.
+Only Bitcoin's `public` volume, which holds a copy of its RPC cookie, is mounted **read-only** at `/mnt/bitcoind` — not its data directory or wallets, and no credential is stored here.
 
 A pending Reindex is an empty `reindex.request` file beside them. `main` removes it before Fulcrum starts, once the index is gone — see [Actions](#actions).
 
@@ -75,15 +75,17 @@ Three models. One is Fulcrum's configuration, one is the banner it serves to cli
 
 ### fulcrum.conf
 
-**Enforced** — rewritten to a fixed value whenever the package writes the file: `datadir`, `tcp`, `rpccookie`, `banner`, `peering`, `announce`, and empty `rpcuser` / `rpcpassword`. The credential pair is pinned empty because authentication is the mounted cookie.
+**Enforced** — rewritten to a fixed value whenever the package writes the file: `datadir`, `tcp`, `rpccookie`, `banner`, `peering`, `announce`, `subnets_to_exclude_from_per_ip_limits`, and empty `rpcuser` / `rpcpassword`. The credential pair is pinned empty because authentication is the mounted cookie.
 
 Two of those are overrides rather than wiring: **`peering` and `announce` are both forced off**, where Fulcrum would otherwise participate in the public Electrum server network and advertise itself. A server behind StartOS is not intended to be a public one.
+
+**`subnets_to_exclude_from_per_ip_limits` adds `10.0.3.1/32` to upstream's loopback defaults.** LAN and WAN clients reach Fulcrum with their own addresses, but every connection from the box itself, from another service, or through Tor arrives from the host's bridge address, so upstream's per-IP client limit (`max_clients_per_ip`, 12) would otherwise cap them all together.
 
 **Derived:** `bitcoind` is the node's RPC address, written by `main` from the node's own binding on every start. When Bitcoin is absent the key is omitted rather than filled with a dead address.
 
 **Yours, through the Configure action:** the RPC timeout and client count, worker threads, `db_max_open_files`, and `max_history`.
 
-**Seeded, then reclaimed once:** `db_mem` is set at install to a quarter of system RAM, capped — a large cache makes the initial index build much faster. When the index finishes, the package lowers it, **but only if the value is still exactly what it seeded.** A value you chose in Configure is left alone, with two exceptions after a reindex, because the package decides by value rather than by who set it: a value equal to the lowered one is put back to the seeded value for the rebuild, and a value equal to the seeded one is lowered when the rebuild finishes, as after the first build.
+**Seeded, then reclaimed once:** `db_mem` is set at install to a quarter of system RAM, capped — a large cache makes the initial index build much faster. When the index finishes, the package lowers it, **but only if the value is still exactly what it seeded.** A value you chose in Configure is left alone, with two exceptions after a reindex or a restore, because the package decides by value rather than by who set it: a value equal to the lowered one is put back to the seeded value for the rebuild, and a value equal to the seeded one is lowered when the rebuild finishes, as after the first build.
 
 Fulcrum reads this file only at startup, so every change to it restarts the daemon.
 
@@ -99,9 +101,9 @@ The text served to connecting Electrum clients. The Configure action writes it, 
 
 One, and it is required — along with a particular configuration of it.
 
-| Dependency | Kind      | Health check | Mount                      | Why                                     |
-| ---------- | --------- | ------------ | -------------------------- | --------------------------------------- |
-| Bitcoin    | `running` | `bitcoind`   | `/mnt/bitcoind`, read-only | Chain data over RPC, and the RPC cookie |
+| Dependency | Kind      | Health check | Mount                                             | Why                                     |
+| ---------- | --------- | ------------ | ------------------------------------------------- | --------------------------------------- |
+| Bitcoin    | `running` | `bitcoind`   | `/mnt/bitcoind`, read-only (`public` volume only) | Chain data over RPC, and the RPC cookie |
 
 **Only the Knots flavor satisfies it**, from `#knots:29.4.1:4` on. Knots schedules the change of proof of work, so only Knots serves the extended headers this build indexes. A standard Bitcoin node does not satisfy the dependency.
 
@@ -143,7 +145,7 @@ Sets the banner and Fulcrum's performance parameters.
 - **What it changes:** `banner.txt`, and the tunable keys in `fulcrum.conf`.
 - **Cost:** seconds, then a restart — Fulcrum only reads its config at startup.
 - **Repeat safety:** idempotent; the form is pre-filled from the current files.
-- **Worth knowing about `db_mem`:** setting it here takes it out of the package's hands. The post-sync reduction only applies to the value install seeded, so a value you choose persists — including through the index build, where a large one is a real speed-up and a small one is a real slow-down. The exceptions come with a reindex, which cannot tell two values from the package's own: one equal to the lowered value is raised for the rebuild, and one equal to the seeded value is lowered when the rebuild finishes.
+- **Worth knowing about `db_mem`:** setting it here takes it out of the package's hands. The post-sync reduction only applies to the value install seeded, so a value you choose persists — including through the index build, where a large one is a real speed-up and a small one is a real slow-down. The exceptions come with a reindex or a restore, which cannot tell two values from the package's own: one equal to the lowered value is raised for the rebuild, and one equal to the seeded value is lowered when the rebuild finishes.
 - **Worth knowing about `max_history`:** an address with more transactions than this returns an empty or partial history rather than an error, so a wallet holding such an address shows the funds as missing. Raise it if that happens.
 
 ### Reindex
@@ -187,10 +189,10 @@ A `primary` failure with no sync progress being logged is the real fault case �
 
 The `main` volume is copied wholesale — `sdk.Backups.ofVolumes('main')` — with the address index excluded.
 
-- **Excluded:** the RocksDB index directories and the lock file. These are derived from the chain and can be very large.
+- **Excluded:** the RocksDB index directories and the lock file, which are derived from the chain and can be very large, and any `*.unparseable-*` copy the SDK sets aside of a config file it could not parse.
 - **Included:** `fulcrum.conf`, `banner.txt`, and `store.json`.
 
-**A restore therefore rebuilds the index from scratch**, which takes as long as the original build did and needs Bitcoin present and synced first. What comes back is the configuration, not the work.
+**A restore therefore rebuilds the index from scratch**, which takes as long as the original build did and needs Bitcoin present and synced first. What comes back is the configuration, not the work. Restore init treats the rebuild as a reindex does: `db_mem` goes back to the seeded value if it is exactly the lowered one, and `syncNotified` is cleared, so the rebuild is notified as a first run.
 
 ## BLAKE2b Proof of Work
 
@@ -210,7 +212,7 @@ Two consequences worth knowing:
 1. **Peering and announcement are disabled.** Fulcrum will not join the public Electrum server network or advertise itself.
 2. **The index is not backed up**, and a restore rebuilds it.
 3. **Bitcoin must run unpruned with `txindex` and ZeroMQ enabled**, which is a change to Bitcoin's configuration, requested as a task on that service.
-4. **`db_mem` is managed until you set it**, after which it is yours — including the post-sync reduction, which no longer applies. A reindex makes two exceptions, because it cannot tell them from the package's own values: a value equal to the lowered one is raised for the rebuild, and one equal to the seeded one is lowered when the rebuild finishes.
+4. **`db_mem` is managed until you set it**, after which it is yours — including the post-sync reduction, which no longer applies. A reindex or a restore makes two exceptions, because it cannot tell them from the package's own values: a value equal to the lowered one is raised for the rebuild, and one equal to the seeded one is lowered when the rebuild finishes.
 5. **The plaintext Electrum port gets no LAN or WAN forward.** Every LAN, `.local` and domain address is the TLS one; a Tor address added with SSL off is the one way to reach the plaintext port from elsewhere.
 6. **No riscv64 build.** x86_64 and aarch64 only.
 
@@ -234,7 +236,7 @@ file_models:
   - /data/store.json
 startos_managed_env_vars: []
 dependencies:
-  - bitcoind # required; mounted read-only at /mnt/bitcoind
+  - bitcoind # required; its public volume mounted read-only at /mnt/bitcoind
 interfaces:
   main: { type: api, port: 50002 } # TLS at the edge; 50001 plaintext is bridge-only
 actions:

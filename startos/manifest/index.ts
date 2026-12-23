@@ -25,5 +25,16 @@ export const manifest = setupManifest({
       arch: ['x86_64', 'aarch64'],
       emulateMissing: false,
     },
+    // aria2, curl, zstd and tar for the Import Index Snapshot action.
+    tools: {
+      source: {
+        dockerBuild: {
+          workdir: 'assets/tools',
+          dockerfile: 'assets/tools/Dockerfile',
+        },
+      },
+      arch: ['x86_64', 'aarch64'],
+      emulateMissing: false,
+    },
   },
 })

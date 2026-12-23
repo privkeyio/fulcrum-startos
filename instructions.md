@@ -4,10 +4,12 @@
 
 - [Start9 Bitcoin Guides](https://docs.start9.com/bitcoin-guides/) — pointing a wallet at your own Electrum server — certificates, SSL and Tor — which wallets work, and archival versus pruned Bitcoin nodes.
 - [Fulcrum documentation](https://github.com/cculianu/Fulcrum/tree/master/doc) — the upstream documentation covering configuration, operation, and tuning.
+- [Example configuration](https://github.com/cculianu/Fulcrum/blob/master/doc/fulcrum-example-config.conf) — every setting, with its default and what it does.
 
 ## Requirements
 
 - **Fulcrum is resource-intensive.** It reserves up to a quarter of the memory StartOS shares out among your services (never more than 2 GB) while building its address index, drops to 512 MB once the index is complete, and needs more on top of that for its own working memory — all while sharing the machine with the Bitcoin node it depends on. The indexes need 180 GB+; combined with a full Bitcoin node (~800 GB), total storage requirements exceed 1 TB, so a 2 TB drive is strongly recommended. Insufficient resources may cause system instability or failure.
+- **Fulcrum needs an SSD.** Building its index is sustained heavy writing alongside Bitcoin. Fulcrum's author expects a mainnet sync on a hard drive to take days at best, and the whole time it competes with Bitcoin for the same disk.
 
 ## What you get on StartOS
 
@@ -40,9 +42,11 @@ Run the **Configure** action to set:
 - **Server Banner** — custom text shown to connecting Electrum clients.
 - **Bitcoin RPC Timeout**, **Bitcoin RPC Clients** — how Fulcrum talks to Bitcoin.
 - **Worker Threads** — leave at `0` to let Fulcrum auto-detect, or pin a specific number.
-- **Database Memory** — the RocksDB cache size in MiB. StartOS sets this for you at install and lowers it to 512 once the index is built, so you should not need to touch it; raise it to trade RAM for faster queries. Once you set it yourself, StartOS stops adjusting it — except around a **Reindex**, where two values look like StartOS's own: 512 is raised for the rebuild and lowered back afterwards, and the default shown here is lowered to 512 when the rebuild finishes.
+- **Database Memory** — the RocksDB cache size in MiB. StartOS sets this for you at install and lowers it to 512 once the index is built, so you should not need to touch it; raise it to trade RAM for faster queries. Once you set it yourself, StartOS stops adjusting it — except around a **Reindex** or restore from backup, where two values look like StartOS's own: 512 is raised for the rebuild and lowered back afterwards, and the default shown here is lowered to 512 when the rebuild finishes.
 - **Database Max Open Files** — raise this if the logs complain about too many open files.
 - **Max Address History** — the most transactions Fulcrum will report for one address. An address busier than the limit comes back with an empty or partial history, balance and coin list instead of an error, so a wallet holding that address shows the funds as missing even though they are still on chain. Raise this if you use an address with a very long history; the limit is there to cap what a single request can cost in memory and time.
+- **Anonymize Logs** — on by default: client IP addresses, Bitcoin addresses and transaction IDs stay out of the logs. Turn it off only while debugging a client.
+- **Max Clients per IP**, **Max Subscriptions per IP**, **Max Subscriptions (all clients)**, **History Lookup Threads**, **Bitcoin Poll Interval** — Fulcrum's anti-abuse and performance limits. Empty fields keep Fulcrum's own defaults, shown under each field. Connections from Tor, from other services on this server and from the server itself never count against the per-IP limits, so they only apply to clients that connect directly.
 
 Saving Configure restarts Fulcrum, because it only reads its configuration at startup. Changing only the banner is the exception — it applies right away, with no restart. Leave the banner field empty to go back to Fulcrum's own default banner.
 
@@ -53,6 +57,21 @@ Run the **Reindex** action if Fulcrum keeps crashing and its logs report a corru
 - Check that Bitcoin is fully synced and try a restart first — neither needs a reindex.
 - The rebuild takes as long as the first one did, which can be several days, and Fulcrum and anything that uses it are unavailable until it finishes. Database Memory is handled as on a fresh install: StartOS's own setting is raised for the rebuild and drops back to 512 when it is done. A value you set is kept, apart from the two exceptions under Database Memory above.
 - If the logs show input/output errors, check your drive before reindexing: a rebuild on a failing drive fails the same way.
+
+### Health checks
+
+- **Index Tip** compares the height Fulcrum serves with Bitcoin's. It turns to failure when the index has stayed 3 or more blocks behind for 10 minutes, which means Fulcrum is stuck: restart it.
+- When Fulcrum keeps stopping, **Electrum (SSL)** and **Sync Progress** show its last fatal error instead of "starting".
+- If the Bitcoin node behind the `bitcoind` id is now on another chain than the one the index was built on (the other side of the SHA256/BLAKE2b split at block 961640, or another network), you get a notification and both checks say so. Fulcrum cannot use that index; run **Reindex** to build one from this node.
+
+### Import Index Snapshot
+
+Building the index takes days. **Import Index Snapshot** replaces it with a ready-made one instead: give it a magnet link, the https URL of a `.torrent`, or the https URL of a `.tar.zst`, `.tar.gz` or `.tar` archive, together with the archive's SHA-256. Fulcrum restarts, downloads the archive (Sync Progress shows how much is on disk), checks the SHA-256, unpacks it in place of the current index and then syncs only the blocks since the snapshot. If anything fails you get a notification and the current index is kept; an unfinished download resumes if you run the action again with the same source.
+
+- **Trust:** Fulcrum does not re-verify an imported index. A tampered one could show wrong balances and history to every wallet that uses this server. Only import a snapshot from a publisher you trust, take the SHA-256 from a list they signed, and check that signature yourself.
+- **Compatibility:** the archive must hold a `fulc2_db` directory written by this Fulcrum (BLAKE2b) build or an earlier release of it; an earlier header format is converted on the first start.
+- **Disk:** the archive and the unpacked index need room at the same time. The current index is deleted only once the new one is unpacked.
+- Nothing is imported by default and the package has no built-in source.
 
 ## Limitations
 

@@ -12,7 +12,8 @@ const bitcoind = sdk.Dependency.required('bitcoind', {
   kind: 'running',
   // Only Knots schedules the change of proof of work, so only Knots serves the extended headers this build exists to
   // index. Requiring the flavor keeps it from being pointed at a node that will never produce them.
-  versionRange: '>=#knots:29.4.1:4',
+  // From #knots:29.5.1:14 Knots also publishes its RPC cookie on a `public` volume, which is all Fulcrum mounts.
+  versionRange: '>=#knots:29.5.1:14',
   healthChecks: ['bitcoind'],
 }).withInit(async (effects) => {
   await sdk.action.createTask(effects, 'bitcoind', autoconfig, 'critical', {
