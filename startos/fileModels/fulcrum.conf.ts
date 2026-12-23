@@ -1,6 +1,10 @@
 import { FileHelper, z } from '@start9labs/start-sdk'
 import { totalmem } from 'os'
 import { sdk } from '../sdk'
+import { rpcCookieName } from 'bitcoin-core-startos/startos/utils'
+
+export const bitcoindMountpoint = '/mnt/bitcoind'
+const bitcoindCookie = `${bitcoindMountpoint}/${rpcCookieName}`
 
 // The post-sync reduction only reclaims db_mem while it still equals this, so a
 // value the user chose in Configure stays theirs.
@@ -22,10 +26,17 @@ export const shape = z.looseObject({
   bitcoind: z.string().optional().catch(undefined),
   rpcuser: z.literal('').catch(''),
   rpcpassword: z.literal('').catch(''),
-  rpccookie: z.literal('/mnt/bitcoind/.cookie').catch('/mnt/bitcoind/.cookie'),
-  tcp: z.literal('0.0.0.0:50001').catch('0.0.0.0:50001'),
+  rpccookie: z.literal(bitcoindCookie).catch(bitcoindCookie),
+  // One line per family: Fulcrum binds IPv6 IPv6-only, and reads ini's quoted `[::]` literally.
+  tcp: z
+    .tuple([z.literal('0.0.0.0:50001'), z.literal(':::50001')])
+    .catch(['0.0.0.0:50001', ':::50001']),
   peering: z.literal(false).catch(false),
   announce: z.literal(false).catch(false),
+  // 10.0.3.1 is the host's bridge address, the source of every connection from the box, another service or Tor.
+  subnets_to_exclude_from_per_ip_limits: z
+    .literal('127.0.0.1/32, ::1/128, 10.0.3.1/32')
+    .catch('127.0.0.1/32, ::1/128, 10.0.3.1/32'),
   bitcoind_timeout: iniNumber,
   bitcoind_clients: iniNumber,
   worker_threads: iniNumber,
@@ -41,4 +52,5 @@ export const fulcrumConf = FileHelper.ini(
     subpath: 'fulcrum.conf',
   },
   shape,
+  { bracketedArray: false },
 )

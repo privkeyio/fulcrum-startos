@@ -10,7 +10,17 @@ import { storeJson } from '../fileModels/store.json'
 // The standard build's 2.1.1:13 and 2.1.3:1 steps, which this flavor's earlier releases never ran.
 const catchUpWithStandardBuild = async ({ effects }: MigrationOpts) => {
   await sdk.action.clearTask(effects, 'bitcoind:other-config')
-  if ((await fulcrumConf.read().once())?.db_mem === undefined) {
+  // Start9's 2.1.4:6: the 2048 default of the StartOS 0.3.5 package (and of the standard build before 2.1.0:8) drops to
+  // the usual value, so the post-sync reduction can reclaim it.
+  const dbMem = (await fulcrumConf.read().once())?.db_mem
+  if (dbMem === 2048) {
+    await fulcrumConf.merge(effects, {
+      db_mem: (await storeJson.read().once())?.syncNotified
+        ? syncedDbMem()
+        : defaultDbMem(),
+    })
+  }
+  if (dbMem === undefined) {
     await fulcrumConf.merge(effects, {
       db_mem: (await storeJson.read().once())?.syncNotified
         ? syncedDbMem()
