@@ -103,6 +103,29 @@ export const main = sdk.setupMain(async ({ effects }) => {
   let converting = false
   // Clients can put text in the log once Fulcrum listens, and the index checks all run before that.
   let listening = false
+  // Fulcrum's last FATAL line, kept across respawns and cleared only by real progress, so a crash
+  // loop shows as a failure with its reason instead of "starting" forever. Ported from Paul Lamb's
+  // Fulcrum Pruned package (paulscode/fulcrum-pruned ce491a7).
+  let lastFatal: string | null = null
+  const noteFatal = (text: string) => {
+    const at = text.indexOf('FATAL: ')
+    if (at >= 0)
+      lastFatal = text
+        .slice(at + 'FATAL: '.length)
+        .split('\n')[0]
+        .trim()
+        .slice(0, 300)
+  }
+  const crashLoop = () =>
+    lastFatal
+      ? ({
+          result: 'failure',
+          message: i18n(
+            'Fulcrum keeps stopping: ${error} See the logs. If they report a corrupted database, run Reindex.',
+            { error: lastFatal },
+          ),
+        } as const)
+      : null
   // Since when the index has been at least BEHIND_BLOCKS behind the node, for the Index Tip check.
   let behindSince: number | null = null
 
@@ -145,16 +168,26 @@ export const main = sdk.setupMain(async ({ effects }) => {
           const decoder = new StringDecoder('utf8')
           return {
             command: ['Fulcrum', '--ts-format', 'none', '/data/fulcrum.conf'],
+            // Fulcrum logs to stdout; stderr carries signal and loader messages, and its fatal line.
+            onStderr: (chunk) => {
+              const text = Buffer.isBuffer(chunk)
+                ? chunk.toString('utf8')
+                : String(chunk)
+              console.error(text)
+              noteFatal(text)
+            },
             onStdout: (chunk) => {
               const lines = (pending + decoder.write(chunk)).split('\n')
               pending = lines.pop() ?? ''
               for (const line of lines) {
                 console.log(line)
+                noteFatal(line)
 
                 if (
                   line.includes('Service started, listening for connections')
                 ) {
                   listening = true
+                  lastFatal = null
                 }
 
                 // This build and the marketplace build can write incompatible header records, and neither
@@ -190,6 +223,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
                 if (line.startsWith('<Controller>')) {
                   lastSyncLog = line.slice('<Controller>'.length).trim()
+                  // Indexing or caught up: whatever stopped it before is behind it.
+                  if (/height: \d+, [\d.]+%|up-to-date/.test(line))
+                    lastFatal = null
                 }
                 // Bitcoin's answer for a block it has not downloaded yet (29.x and later, then 28.x); Fulcrum retries every 2 s.
                 if (
@@ -218,6 +254,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           )
 
           if (result.result === 'success') return result
+
+          const failing = crashLoop()
+          if (failing) return failing
 
           if (converting) {
             return {
@@ -318,6 +357,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           )
 
           if (fulcrumReady.result === 'success') return fulcrumReady
+
+          const failing = crashLoop()
+          if (failing) return failing
 
           if (Date.now() - missingBlockAt < 30_000)
             return {

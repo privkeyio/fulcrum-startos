@@ -59,6 +59,7 @@ export default {
     54: 'Fulcrum va ${behind} bloques por detrás de Bitcoin (índice en ${height}, Bitcoin en ${node}) y no lo alcanza desde hace ${minutes} minutos. Puede estar atascado: reinícielo.',
     55: 'No se pudo comparar la altura de Fulcrum con la de Bitcoin',
     56: 'Esta comprobación no ha terminado tras un minuto',
+    57: 'Fulcrum se sigue deteniendo: ${error} Consulte los registros. Si informan de una base de datos dañada, ejecute Reindexar.',
   },
   de_DE: {
     0: 'Fulcrum wird gestartet',
@@ -118,6 +119,7 @@ export default {
     54: 'Fulcrum liegt ${behind} Blöcke hinter Bitcoin (Index bei ${height}, Bitcoin bei ${node}) und hat seit ${minutes} Minuten nicht aufgeholt. Es hängt womöglich: starten Sie es neu.',
     55: 'Die Höhe von Fulcrum konnte nicht mit der von Bitcoin verglichen werden',
     56: 'Diese Prüfung ist nach einer Minute nicht fertig',
+    57: 'Fulcrum hält immer wieder an: ${error} Sehen Sie in die Protokolle. Melden sie eine beschädigte Datenbank, führen Sie Neu indizieren aus.',
   },
   pl_PL: {
     0: 'Uruchamianie Fulcrum',
@@ -177,6 +179,7 @@ export default {
     54: 'Fulcrum jest ${behind} bloków za Bitcoin (indeks na ${height}, Bitcoin na ${node}) i nie dogania od ${minutes} minut. Może się zawiesił: uruchom go ponownie.',
     55: 'Nie udało się porównać wysokości Fulcrum z wysokością Bitcoin',
     56: 'To sprawdzenie nie zakończyło się po minucie',
+    57: 'Fulcrum ciągle się zatrzymuje: ${error} Sprawdź logi. Jeśli zgłaszają uszkodzoną bazę danych, uruchom Reindeksuj.',
   },
   fr_FR: {
     0: 'Démarrage de Fulcrum',
@@ -236,5 +239,6 @@ export default {
     54: 'Fulcrum a ${behind} blocs de retard sur Bitcoin (index à ${height}, Bitcoin à ${node}) et ne rattrape pas depuis ${minutes} minutes. Il est peut-être bloqué : redémarrez-le.',
     55: 'Impossible de comparer la hauteur de Fulcrum avec celle de Bitcoin',
     56: "Cette vérification n'a pas abouti après une minute",
+    57: "Fulcrum s'arrête sans cesse : ${error} Consultez les journaux. S'ils signalent une base de données corrompue, lancez Réindexer.",
   },
 } satisfies Record<string, LangDict>
