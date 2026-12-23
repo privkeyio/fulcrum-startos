@@ -4,11 +4,15 @@ import { T } from '@start9labs/start-sdk'
 import { StringDecoder } from 'string_decoder'
 import { sdk } from './sdk'
 import { i18n } from './i18n'
-import { electrumPort, reindexRequest, resetSyncState } from './utils'
+import { bounded, reindexRequest, unanswered } from './utils'
+import { electrumPort } from './utils'
+import { fulcrumHeight, nodeHeight } from './node'
 import { manifest as bitcoinManifest } from 'bitcoin-core-startos/startos/manifest'
 import {
   rpcHostId,
+  rpcLocalHostId,
   rpcPort,
+  rpcPortLocal,
   rpcVolumeId,
 } from 'bitcoin-core-startos/startos/utils'
 import { storeJson } from './fileModels/store.json'
@@ -40,6 +44,12 @@ async function discardIndex(effects: T.Effects) {
   await storeJson.merge(effects, { syncNotified: false })
 }
 
+// Index Tip turns to failure when the index stays this many blocks behind the node this long. A new
+// block normally takes Fulcrum seconds; a stall (a stuck Controller, a node that stopped answering)
+// is what this catches, and a restart is what clears it.
+const BEHIND_BLOCKS = 3
+const BEHIND_MINUTES = 10
+
 export const main = sdk.setupMain(async ({ effects }) => {
   console.info(i18n('Starting Fulcrum'))
 
@@ -67,6 +77,15 @@ export const main = sdk.setupMain(async ({ effects }) => {
     })
     .const()
   await fulcrumConf.merge(effects, { bitcoind: bitcoindRpc ?? undefined })
+  // Bitcoin's REST on its bridge-only binding, for the checks that compare heights and chains.
+  const bitcoindRest = await sdk.host
+    .getBridgeAddress(effects, {
+      packageId: 'bitcoind',
+      hostId: rpcLocalHostId,
+      internalPort: rpcPortLocal,
+      ssl: false,
+    })
+    .const()
 
   // Consted *after* the merge above so that write is already part of the
   // captured value — consting first would see its own `bitcoind` write as a
@@ -84,6 +103,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
   let converting = false
   // Clients can put text in the log once Fulcrum listens, and the index checks all run before that.
   let listening = false
+  // Since when the index has been at least BEHIND_BLOCKS behind the node, for the Index Tip check.
+  let behindSince: number | null = null
 
   return sdk.Daemons.of(effects)
     .addDaemon('primary', {
@@ -218,6 +239,70 @@ export const main = sdk.setupMain(async ({ effects }) => {
         },
       },
       requires: [],
+    })
+    .addHealthCheck('index-tip', {
+      ready: {
+        display: i18n('Index Tip'),
+        // Only once Fulcrum serves: while it builds its index, Sync Progress reports.
+        fn: bounded(async () => {
+          if (!bitcoindRest)
+            return {
+              result: 'loading',
+              message: i18n(
+                "Could not compare Fulcrum's height with Bitcoin's",
+              ),
+            }
+          let node: number, height: number
+          try {
+            ;[node, height] = await Promise.all([
+              nodeHeight(bitcoindRest),
+              fulcrumHeight(),
+            ])
+          } catch {
+            return {
+              result: 'loading',
+              message: i18n(
+                "Could not compare Fulcrum's height with Bitcoin's",
+              ),
+            }
+          }
+          const behind = node - height
+          if (behind < BEHIND_BLOCKS) {
+            behindSince = null
+            return {
+              result: 'success',
+              message: i18n("At Bitcoin's tip, block ${height}", {
+                height: String(height),
+              }),
+            }
+          }
+          behindSince ??= Date.now()
+          const minutes = Math.floor((Date.now() - behindSince) / 60_000)
+          if (minutes < BEHIND_MINUTES)
+            return {
+              result: 'loading',
+              message: i18n(
+                'Catching up with Bitcoin: ${behind} blocks behind',
+                {
+                  behind: String(behind),
+                },
+              ),
+            }
+          return {
+            result: 'failure',
+            message: i18n(
+              'Fulcrum is ${behind} blocks behind Bitcoin (index at ${height}, Bitcoin at ${node}) and has not caught up for ${minutes} minutes. It may be stuck: restart it.',
+              {
+                behind: String(behind),
+                height: String(height),
+                node: String(node),
+                minutes: String(minutes),
+              },
+            ),
+          }
+        }, unanswered),
+      },
+      requires: ['primary'],
     })
     .addHealthCheck('sync-progress', {
       ready: {

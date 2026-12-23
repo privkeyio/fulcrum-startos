@@ -57,6 +57,12 @@ const dict = {
   "Threads that read an address's history from the database. More can help wallets with long histories on a fast drive.": 48,
   'Bitcoin Poll Interval (seconds)': 49,
   'How often Fulcrum asks Bitcoin for a new block when no ZMQ notification arrives.': 50,
+  'Index Tip': 51,
+  "At Bitcoin's tip, block ${height}": 52,
+  'Catching up with Bitcoin: ${behind} blocks behind': 53,
+  'Fulcrum is ${behind} blocks behind Bitcoin (index at ${height}, Bitcoin at ${node}) and has not caught up for ${minutes} minutes. It may be stuck: restart it.': 54,
+  "Could not compare Fulcrum's height with Bitcoin's": 55,
+  'This check has not finished after a minute': 56,
 } as const
 
 export type I18nKey = keyof typeof dict
