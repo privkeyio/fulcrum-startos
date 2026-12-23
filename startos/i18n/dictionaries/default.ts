@@ -64,6 +64,8 @@ const dict = {
   "Could not compare Fulcrum's height with Bitcoin's": 55,
   'This check has not finished after a minute': 56,
   'Fulcrum keeps stopping: ${error} See the logs. If they report a corrupted database, run Reindex.': 57,
+  'Index on another chain': 58,
+  'The address index was built on another chain than the Bitcoin node now installed (${detail}), so Fulcrum cannot use it. Run Reindex to build a new index from this node.': 59,
 } as const
 
 export type I18nKey = keyof typeof dict

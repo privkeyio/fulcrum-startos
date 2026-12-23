@@ -6,7 +6,13 @@ import { sdk } from './sdk'
 import { i18n } from './i18n'
 import { bounded, reindexRequest, unanswered } from './utils'
 import { electrumPort } from './utils'
-import { fulcrumHeight, nodeHeight } from './node'
+import {
+  forgetChain,
+  fulcrumHeight,
+  guardChain,
+  nodeHeight,
+  stampChain,
+} from './node'
 import { manifest as bitcoinManifest } from 'bitcoin-core-startos/startos/manifest'
 import {
   rpcHostId,
@@ -31,6 +37,7 @@ async function discardIndex(effects: T.Effects) {
       force: true,
     })
   }
+  await forgetChain()
   if (
     (await fulcrumConf.read((c) => c.db_mem).once()) === syncedDbMem() &&
     syncedDbMem() < defaultDbMem()
@@ -117,15 +124,25 @@ export const main = sdk.setupMain(async ({ effects }) => {
         .slice(0, 300)
   }
   const crashLoop = () =>
-    lastFatal
+    wrongChain
       ? ({
           result: 'failure',
           message: i18n(
-            'Fulcrum keeps stopping: ${error} See the logs. If they report a corrupted database, run Reindex.',
-            { error: lastFatal },
+            'The address index was built on another chain than the Bitcoin node now installed (${detail}), so Fulcrum cannot use it. Run Reindex to build a new index from this node.',
+            { detail: wrongChain },
           ),
         } as const)
-      : null
+      : lastFatal
+        ? ({
+            result: 'failure',
+            message: i18n(
+              'Fulcrum keeps stopping: ${error} See the logs. If they report a corrupted database, run Reindex.',
+              { error: lastFatal },
+            ),
+          } as const)
+        : null
+  // Set when the chain guard finds the index was built on another chain than the node's.
+  let wrongChain: string | null = null
   // Since when the index has been at least BEHIND_BLOCKS behind the node, for the Index Tip check.
   let behindSince: number | null = null
 
@@ -152,7 +169,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
       ),
       exec: {
         // The SDK calls fn on every respawn, so a restarted Fulcrum inherits no partial line or progress.
-        fn: async () => {
+        fn: async (_, signal) => {
           lastSyncLog = null
           missingBlockAt = 0
           converting = false
@@ -164,6 +181,23 @@ export const main = sdk.setupMain(async ({ effects }) => {
             store.syncNotified = false
             await rm(reindexRequest, { force: true })
           }
+          // Is the index still on the node's chain? Waits for the node when there is something to
+          // check, and changes nothing if it never answers. A mismatch is reported, not repaired:
+          // Fulcrum stops on it by itself, and Reindex builds a new index from this node.
+          if (bitcoindRest) {
+            const before = wrongChain
+            wrongChain = await guardChain(bitcoindRest, signal)
+            if (wrongChain && wrongChain !== before)
+              await sdk.notification.create(effects, {
+                level: 'warning',
+                title: i18n('Index on another chain'),
+                message: i18n(
+                  'The address index was built on another chain than the Bitcoin node now installed (${detail}), so Fulcrum cannot use it. Run Reindex to build a new index from this node.',
+                  { detail: wrongChain },
+                ),
+              })
+          }
+          if (signal.aborted) return null
           let pending = ''
           const decoder = new StringDecoder('utf8')
           return {
@@ -226,6 +260,13 @@ export const main = sdk.setupMain(async ({ effects }) => {
                   // Indexing or caught up: whatever stopped it before is behind it.
                   if (/height: \d+, [\d.]+%|up-to-date/.test(line))
                     lastFatal = null
+                  // A height Fulcrum has indexed from this node, which the chain record may be
+                  // stamped from. Fire and forget; it retries at the next line.
+                  const indexed =
+                    /height: (\d+), [\d.]+%/.exec(line) ??
+                    /Block height (\d+), up-to-date/.exec(line)
+                  if (indexed && bitcoindRest)
+                    stampChain(bitcoindRest, Number(indexed[1])).catch(() => {})
                 }
                 // Bitcoin's answer for a block it has not downloaded yet (29.x and later, then 28.x); Fulcrum retries every 2 s.
                 if (

@@ -60,6 +60,8 @@ export default {
     55: 'No se pudo comparar la altura de Fulcrum con la de Bitcoin',
     56: 'Esta comprobación no ha terminado tras un minuto',
     57: 'Fulcrum se sigue deteniendo: ${error} Consulte los registros. Si informan de una base de datos dañada, ejecute Reindexar.',
+    58: 'Índice de otra cadena',
+    59: 'El índice de direcciones se construyó sobre una cadena distinta de la del nodo Bitcoin instalado ahora (${detail}), así que Fulcrum no puede usarlo. Ejecute Reindexar para construir un índice nuevo a partir de este nodo.',
   },
   de_DE: {
     0: 'Fulcrum wird gestartet',
@@ -120,6 +122,8 @@ export default {
     55: 'Die Höhe von Fulcrum konnte nicht mit der von Bitcoin verglichen werden',
     56: 'Diese Prüfung ist nach einer Minute nicht fertig',
     57: 'Fulcrum hält immer wieder an: ${error} Sehen Sie in die Protokolle. Melden sie eine beschädigte Datenbank, führen Sie Neu indizieren aus.',
+    58: 'Index einer anderen Chain',
+    59: 'Der Adressindex wurde auf einer anderen Chain aufgebaut als der des jetzt installierten Bitcoin-Knotens (${detail}), daher kann Fulcrum ihn nicht verwenden. Führen Sie Neu indizieren aus, um einen neuen Index aus diesem Knoten aufzubauen.',
   },
   pl_PL: {
     0: 'Uruchamianie Fulcrum',
@@ -180,6 +184,8 @@ export default {
     55: 'Nie udało się porównać wysokości Fulcrum z wysokością Bitcoin',
     56: 'To sprawdzenie nie zakończyło się po minucie',
     57: 'Fulcrum ciągle się zatrzymuje: ${error} Sprawdź logi. Jeśli zgłaszają uszkodzoną bazę danych, uruchom Reindeksuj.',
+    58: 'Indeks z innego łańcucha',
+    59: 'Indeks adresów zbudowano na innym łańcuchu niż łańcuch obecnie zainstalowanego węzła Bitcoin (${detail}), więc Fulcrum nie może go użyć. Uruchom Reindeksuj, aby zbudować nowy indeks z tego węzła.',
   },
   fr_FR: {
     0: 'Démarrage de Fulcrum',
@@ -240,5 +246,7 @@ export default {
     55: 'Impossible de comparer la hauteur de Fulcrum avec celle de Bitcoin',
     56: "Cette vérification n'a pas abouti après une minute",
     57: "Fulcrum s'arrête sans cesse : ${error} Consultez les journaux. S'ils signalent une base de données corrompue, lancez Réindexer.",
+    58: "Index d'une autre chaîne",
+    59: "L'index d'adresses a été construit sur une autre chaîne que celle du nœud Bitcoin installé maintenant (${detail}), donc Fulcrum ne peut pas l'utiliser. Lancez Réindexer pour construire un nouvel index à partir de ce nœud.",
   },
 } satisfies Record<string, LangDict>
