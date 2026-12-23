@@ -31,13 +31,23 @@ const catchUpWithStandardBuild = async ({ effects }: MigrationOpts) => {
 }
 
 export const current = VersionInfo.of({
-  version: '#blake:2.1.4:0',
+  version: '#blake:2.1.4:1',
   releaseNotes: {
     en_US: `Fulcrum that follows Bitcoin's change of proof-of-work algorithm to BLAKE2b.
 
 The proof of work changes at an activation height: from that block on, block headers are 164 bytes and hashed with BLAKE2b rather than 80 bytes and SHA256d. History is continuous, so blocks below that height keep their original headers and both forms coexist in one index. The standard build cannot parse the new form and stops at the activation block rather than serving wrong data. This one reads both.
 
-## What changed
+## What changed in 2.1.4:1
+
+Catches up with Start9's package (2.1.4:8): StartOS 0.4.3 SDK, Electrum also on IPv6, and connections from Tor, other services or this server no longer share one per-IP limit of 12. On restore, the database memory and the sync notice are reset. Only Bitcoin's public volume (the RPC cookie) is mounted, so this needs Bitcoin Knots #knots:29.5.1:14 or later.
+
+Logs are anonymous by default: client IP addresses, Bitcoin addresses and transaction IDs stay out of them (Configure > Anonymize Logs). Configure also offers Fulcrum's per-IP and global subscription limits, clients per IP, history lookup threads and the Bitcoin poll interval, with Fulcrum's own defaults.
+
+A new Index Tip check fails when the index stays behind Bitcoin for 10 minutes, a crash loop now shows Fulcrum's last fatal error, and a notification warns if the node is now on another chain than the one the index was built on.
+
+A new Import Index Snapshot action replaces the index with a ready-made one, over BitTorrent or https, checked against a SHA-256 you give. It has no built-in source; see the instructions before using it.
+
+## What changed in 2.1.4:0
 
 Builds Fulcrum 2.1.4. Address history lookups now read uncached transaction hashes on a small pool of threads rather than one database read at a time, so a wallet with a long history loads faster.
 
