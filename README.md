@@ -53,11 +53,13 @@ Log timestamps are turned off because StartOS adds its own; leaving both produce
 
 One volume, plus a read-only view of the Bitcoin node's.
 
-| Volume | Mount Point | Purpose                                                                   |
-| ------ | ----------- | ------------------------------------------------------------------------- |
-| `main` | `/data`     | `fulcrum.conf`, `banner.txt`, `store.json`, and the RocksDB address index |
+| Volume | Mount Point | Purpose                                                                                 |
+| ------ | ----------- | --------------------------------------------------------------------------------------- |
+| `main` | `/data`     | `fulcrum.conf`, `banner.txt`, `store.json`, `chain.json`, and the RocksDB address index |
 
 Only Bitcoin's `public` volume, which holds a copy of its RPC cookie, is mounted **read-only** at `/mnt/bitcoind` — not its data directory or wallets, and no credential is stored here.
+
+`chain.json` records which chain the index was built on (the genesis hash, and the hash at block 961640 once the index has passed it), for the chain guard described under [Health Checks](#health-checks). It is written only from heights Fulcrum has indexed, and removed with the index.
 
 A pending Reindex is an empty `reindex.request` file beside them. `main` removes it before Fulcrum starts, once the index is gone — see [Actions](#actions).
 
@@ -83,7 +85,9 @@ Two of those are overrides rather than wiring: **`peering` and `announce` are bo
 
 **Derived:** `bitcoind` is the node's RPC address, written by `main` from the node's own binding on every start. When Bitcoin is absent the key is omitted rather than filled with a dead address.
 
-**Yours, through the Configure action:** the RPC timeout and client count, worker threads, `db_max_open_files`, and `max_history`.
+**Yours, through the Configure action:** the RPC timeout and client count, worker threads, `db_max_open_files`, `max_history`, and the limits `max_clients_per_ip`, `max_subs_per_ip`, `max_subs`, `history_lookup_threads` and `polltime`. An empty limit field keeps Fulcrum's own default.
+
+**Seeded on, then yours:** `anon_logs` is written `true` at install and on the first start of an existing server that never set it, so client IP addresses, Bitcoin addresses and transaction IDs stay out of the logs. Configure turns it off.
 
 **Seeded, then reclaimed once:** `db_mem` is set at install to a quarter of system RAM, capped — a large cache makes the initial index build much faster. When the index finishes, the package lowers it, **but only if the value is still exactly what it seeded.** A value you chose in Configure is left alone, with two exceptions after a reindex or a restore, because the package decides by value rather than by who set it: a value equal to the lowered one is put back to the seeded value for the rebuild, and a value equal to the seeded one is lowered when the rebuild finishes, as after the first build.
 
@@ -95,7 +99,7 @@ The text served to connecting Electrum clients. The Configure action writes it, 
 
 ### store.json
 
-`syncNotified` alone: whether the one-time sync-complete notification has been sent.
+Two flags: `syncNotified`, whether the one-time sync-complete notification has been sent, and `legacyDbMemChecked`, whether the one-time lowering of a legacy `db_mem` of 2048 (left by the StartOS 0.3.5 package and early 0.4 builds) has run. A new install starts with it set, so a 2048 chosen later is never touched.
 
 ## Dependencies
 
@@ -105,11 +109,11 @@ One, and it is required — along with a particular configuration of it.
 | ---------- | --------- | ------------ | ------------------------------------------------- | --------------------------------------- |
 | Bitcoin    | `running` | `bitcoind`   | `/mnt/bitcoind`, read-only (`public` volume only) | Chain data over RPC, and the RPC cookie |
 
-**Only the Knots flavor satisfies it**, from `#knots:29.4.1:4` on. Knots schedules the change of proof of work, so only Knots serves the extended headers this build indexes. A standard Bitcoin node does not satisfy the dependency.
+**Only the Knots flavor satisfies it**, from `#knots:29.5.1:14` on, the first that publishes its RPC cookie on the `public` volume and serves REST on its bridge-only `rpc-local` binding. Knots schedules the change of proof of work, so only Knots serves the extended headers this build indexes. A standard Bitcoin node does not satisfy the dependency.
 
 **Fulcrum also needs Bitcoin configured a specific way, and asks for it as a task on Bitcoin's own page** — pruning off, `txindex` on, and ZeroMQ on. See [Tasks](#tasks).
 
-The RPC address is resolved from Bitcoin's own binding over the service bridge, so a Bitcoin update does not move it and nothing is configured by hand.
+The RPC address is resolved from Bitcoin's own binding over the service bridge, so a Bitcoin update does not move it and nothing is configured by hand. Index Tip and the chain guard read Bitcoin's REST interface (`chaininfo.json`, `blockhashbyheight`) on its `rpc-local` binding, which needs no credentials and never leaves the box.
 
 ## Network Access and Interfaces
 
@@ -140,9 +144,10 @@ Two actions: the settings, and the recovery for a corrupted index.
 
 ### Configure
 
-Sets the banner and Fulcrum's performance parameters.
+Sets the banner, log anonymity, Fulcrum's performance parameters and its anti-abuse limits.
 
 - **What it changes:** `banner.txt`, and the tunable keys in `fulcrum.conf`.
+- **The limits:** Max Clients per IP, Max Subscriptions per IP, Max Subscriptions (all clients), History Lookup Threads and Bitcoin Poll Interval. Each shows Fulcrum's default under it, and an empty field keeps that default. Connections from 127.0.0.1, ::1 and the host bridge 10.0.3.1 (Tor, other services, the box itself) are exempt from the per-IP ones.
 - **Cost:** seconds, then a restart — Fulcrum only reads its config at startup.
 - **Repeat safety:** idempotent; the form is pre-filled from the current files.
 - **Worth knowing about `db_mem`:** setting it here takes it out of the package's hands. The post-sync reduction only applies to the value install seeded, so a value you choose persists — including through the index build, where a large one is a real speed-up and a small one is a real slow-down. The exceptions come with a reindex or a restore, which cannot tell two values from the package's own: one equal to the lowered value is raised for the rebuild, and one equal to the seeded value is lowered when the rebuild finishes.
@@ -172,16 +177,23 @@ Note where the prompt appears: on **Bitcoin's** page, with nothing there explain
 
 ## Health Checks
 
-Two checks, and they differ in what they mean during the index build.
+Three checks, and they differ in what they mean during the index build.
 
-| Check                           | Method                                                          |
-| ------------------------------- | --------------------------------------------------------------- |
-| `primary` "Electrum (SSL)"      | The Electrum port is listening; reports `loading` while syncing |
-| `sync-progress` "Sync Progress" | Fulcrum's own progress output, read from its logs               |
+| Check                           | Method                                                                     |
+| ------------------------------- | -------------------------------------------------------------------------- |
+| `primary` "Electrum (SSL)"      | The Electrum port is listening; reports `loading` while syncing            |
+| `index-tip` "Index Tip"         | Fulcrum's `blockchain.headers.subscribe` height against Bitcoin's REST one |
+| `sync-progress` "Sync Progress" | Fulcrum's own progress output, read from its logs                          |
 
-**Neither failing during the initial index build is a fault.** The Electrum port genuinely does not open until the index is complete, so `primary` reports `loading` rather than failure for as long as Fulcrum is logging progress. `sync-progress` shows Fulcrum's latest `<Controller>` line, so it is the one to read for how far along the build is; it reports success once the port opens.
+**Neither `primary` nor `sync-progress` failing during the initial index build is a fault.** The Electrum port genuinely does not open until the index is complete, so `primary` reports `loading` rather than failure for as long as Fulcrum is logging progress. `sync-progress` shows Fulcrum's latest `<Controller>` line, so it is the one to read for how far along the build is; it reports success once the port opens.
 
 A `primary` failure with no sync progress being logged is the real fault case — the daemon is not running. A Fulcrum that cannot reach Bitcoin keeps running and logs `<Controller> Waiting for bitcoind...`, so during the index build that is what Sync Progress shows.
+
+**Index Tip** runs once `primary` is ready. It succeeds while the index is less than 3 blocks behind Bitcoin, shows `loading` with the gap while it is further behind but still indexing, and fails when it has stayed 3 or more behind without indexing a block for 10 minutes: a stuck Controller or a node that stopped answering, which a restart clears. Each run is bounded to a minute, so a hung query shows `starting` instead of freezing the check, and a closed or silent socket counts as no answer.
+
+**A crash loop shows its reason.** Fulcrum's last `FATAL:` message (the first non-empty line after the tag) is kept across respawns, and while the Electrum port is closed `primary` and Sync Progress report it as a failure instead of `starting`. It is cleared once Fulcrum indexes or listens again.
+
+**The chain guard.** The `bitcoind` id is shared by SHA256 and BLAKE2b nodes, so the node behind an existing index can change chain or network. Before every Fulcrum start, `main` compares `chain.json` with the node's genesis and, once the node has it, block 961640, waiting up to five minutes for the node. On a mismatch it posts a notification and `primary` and Sync Progress fail with the difference; nothing is deleted, and Reindex builds a new index from this node. An index with no record, or still below the split, is valid on both chains.
 
 **A Bitcoin bootstrapped from a UTXO snapshot cannot serve the blocks beneath the snapshot until its background validation downloads them.** Fulcrum indexes from genesis, so it requests one, gets `Block not available (not fully downloaded)` (`Block not found on disk` on Bitcoin Core 28), abandons that sync attempt, and retries from its own tip every 2 seconds, following Bitcoin's download up. While such an error has been logged in the last 30 seconds, Sync Progress reports **Waiting for Bitcoin to provide historical blocks** instead of the failure lines. The same message on a node that never loaded a snapshot means Bitcoin's block files are damaged; its Reindex Blockchain action repairs them.
 
@@ -190,7 +202,7 @@ A `primary` failure with no sync progress being logged is the real fault case �
 The `main` volume is copied wholesale — `sdk.Backups.ofVolumes('main')` — with the address index excluded.
 
 - **Excluded:** the RocksDB index directories and the lock file, which are derived from the chain and can be very large, and any `*.unparseable-*` copy the SDK sets aside of a config file it could not parse.
-- **Included:** `fulcrum.conf`, `banner.txt`, and `store.json`.
+- **Included:** `fulcrum.conf`, `banner.txt`, `store.json`, and `chain.json`.
 
 **A restore therefore rebuilds the index from scratch**, which takes as long as the original build did and needs Bitcoin present and synced first. What comes back is the configuration, not the work. Restore init treats the rebuild as a reindex does: `db_mem` goes back to the seeded value if it is exactly the lowered one, and `syncNotified` is cleared, so the rebuild is notified as a first run.
 
@@ -234,6 +246,7 @@ file_models:
   - /data/fulcrum.conf
   - /data/banner.txt
   - /data/store.json
+  - /data/chain.json # which chain the index was built on
 startos_managed_env_vars: []
 dependencies:
   - bitcoind # required; its public volume mounted read-only at /mnt/bitcoind
@@ -246,5 +259,6 @@ tasks:
   - { action: autoconfig, severity: critical } # on bitcoind: unpruned, txindex, ZMQ
 health_checks:
   - primary # displayed "Electrum (SSL)"
+  - index-tip # displayed "Index Tip"
   - sync-progress # displayed "Sync Progress"
 ```

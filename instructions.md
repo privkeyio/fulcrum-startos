@@ -45,6 +45,8 @@ Run the **Configure** action to set:
 - **Database Memory** — the RocksDB cache size in MiB. StartOS sets this for you at install and lowers it to 512 once the index is built, so you should not need to touch it; raise it to trade RAM for faster queries. Once you set it yourself, StartOS stops adjusting it — except around a **Reindex** or restore from backup, where two values look like StartOS's own: 512 is raised for the rebuild and lowered back afterwards, and the default shown here is lowered to 512 when the rebuild finishes.
 - **Database Max Open Files** — raise this if the logs complain about too many open files.
 - **Max Address History** — the most transactions Fulcrum will report for one address. An address busier than the limit comes back with an empty or partial history, balance and coin list instead of an error, so a wallet holding that address shows the funds as missing even though they are still on chain. Raise this if you use an address with a very long history; the limit is there to cap what a single request can cost in memory and time.
+- **Anonymize Logs** — on by default: client IP addresses, Bitcoin addresses and transaction IDs stay out of the logs. Turn it off only while debugging a client.
+- **Max Clients per IP**, **Max Subscriptions per IP**, **Max Subscriptions (all clients)**, **History Lookup Threads**, **Bitcoin Poll Interval** — Fulcrum's anti-abuse and performance limits. Empty fields keep Fulcrum's own defaults, shown under each field. Connections from Tor, from other services on this server and from the server itself never count against the per-IP limits, so they only apply to clients that connect directly.
 
 Saving Configure restarts Fulcrum, because it only reads its configuration at startup. Changing only the banner is the exception — it applies right away, with no restart. Leave the banner field empty to go back to Fulcrum's own default banner.
 
@@ -55,6 +57,12 @@ Run the **Reindex** action if Fulcrum keeps crashing and its logs report a corru
 - Check that Bitcoin is fully synced and try a restart first — neither needs a reindex.
 - The rebuild takes as long as the first one did, which can be several days, and Fulcrum and anything that uses it are unavailable until it finishes. Database Memory is handled as on a fresh install: StartOS's own setting is raised for the rebuild and drops back to 512 when it is done. A value you set is kept, apart from the two exceptions under Database Memory above.
 - If the logs show input/output errors, check your drive before reindexing: a rebuild on a failing drive fails the same way.
+
+### Health checks
+
+- **Index Tip** compares the height Fulcrum serves with Bitcoin's. It turns to failure when the index is 3 or more blocks behind and has not indexed a block for 10 minutes, which means Fulcrum is stuck: restart it. While the index keeps moving it shows how far behind it is.
+- When Fulcrum keeps stopping, **Electrum (SSL)** and **Sync Progress** show its last fatal error instead of "starting".
+- If the Bitcoin node behind the `bitcoind` id is now on another chain than the one the index was built on (the other side of the SHA256/BLAKE2b split at block 961640, or another network), you get a notification and both checks say so. Fulcrum cannot use that index; run **Reindex** to build one from this node.
 
 ## Limitations
 
