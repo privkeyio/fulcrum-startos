@@ -114,14 +114,16 @@ export const main = sdk.setupMain(async ({ effects }) => {
   // loop shows as a failure with its reason instead of "starting" forever. Ported from Paul Lamb's
   // Fulcrum Pruned package (paulscode/fulcrum-pruned ce491a7).
   let lastFatal: string | null = null
+  // The message can start on a later line than the FATAL: tag, so take the first one with text.
   const noteFatal = (text: string) => {
     const at = text.indexOf('FATAL: ')
-    if (at >= 0)
-      lastFatal = text
-        .slice(at + 'FATAL: '.length)
-        .split('\n')[0]
-        .trim()
-        .slice(0, 300)
+    if (at < 0) return
+    const message = text
+      .slice(at + 'FATAL: '.length)
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l !== '')
+    if (message) lastFatal = message.slice(0, 300)
   }
   const crashLoop = () =>
     wrongChain
