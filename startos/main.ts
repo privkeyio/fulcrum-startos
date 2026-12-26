@@ -143,8 +143,10 @@ export const main = sdk.setupMain(async ({ effects }) => {
         : null
   // Set when the chain guard finds the index was built on another chain than the node's.
   let wrongChain: string | null = null
-  // Since when the index has been at least BEHIND_BLOCKS behind the node, for the Index Tip check.
+  // Since when the index has been at least BEHIND_BLOCKS behind the node without moving, for the
+  // Index Tip check, and the index height it was last seen at.
   let behindSince: number | null = null
+  let lastTip: number | null = null
 
   return sdk.Daemons.of(effects)
     .addDaemon('primary', {
@@ -347,6 +349,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
             }
           }
           const behind = node - height
+          // A block indexed since the last run means Fulcrum is catching up, so the clock restarts.
+          if (lastTip !== null && height > lastTip) behindSince = null
+          lastTip = height
           if (behind < BEHIND_BLOCKS) {
             behindSince = null
             return {
@@ -371,7 +376,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
           return {
             result: 'failure',
             message: i18n(
-              'Fulcrum is ${behind} blocks behind Bitcoin (index at ${height}, Bitcoin at ${node}) and has not caught up for ${minutes} minutes. It may be stuck: restart it.',
+              'Fulcrum is ${behind} blocks behind Bitcoin (index at ${height}, Bitcoin at ${node}) and has not indexed a block for ${minutes} minutes. It may be stuck: restart it.',
               {
                 behind: String(behind),
                 height: String(height),
