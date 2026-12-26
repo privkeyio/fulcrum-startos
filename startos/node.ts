@@ -46,13 +46,18 @@ export function fulcrumHeight(timeoutMs = 10_000): Promise<number> {
   return new Promise((resolve, reject) => {
     const socket = new Socket()
     let buf = ''
+    let settled = false
     const done = (err: Error | null, height?: number) => {
+      if (settled) return
+      settled = true
       socket.destroy()
       if (err) reject(err)
       else resolve(height!)
     }
     socket.setTimeout(timeoutMs, () => done(new Error('timeout')))
     socket.on('error', (e) => done(e))
+    // Fulcrum closing the connection without a reply (shutting down, or over its client limit).
+    socket.on('close', () => done(new Error('closed without a reply')))
     socket.on('data', (chunk) => {
       buf += chunk.toString('utf8')
       const nl = buf.indexOf('\n')
