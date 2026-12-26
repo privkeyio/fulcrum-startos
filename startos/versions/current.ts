@@ -7,20 +7,24 @@ import {
 } from '../fileModels/fulcrum.conf'
 import { storeJson } from '../fileModels/store.json'
 
+// Start9's 2.1.4:6: the 2048 default of the StartOS 0.3.5 package (and of the standard build before
+// 2.1.0:8) drops to the usual value, so the post-sync reduction can reclaim it. Once only: store.json
+// records that it ran, so a 2048 chosen in Configure afterwards survives later updates.
+const lowerLegacyDbMem = async (effects: MigrationOpts['effects']) => {
+  const store = await storeJson.read().once()
+  if (store?.legacyDbMemChecked) return
+  if ((await fulcrumConf.read((c) => c.db_mem).once()) === 2048) {
+    await fulcrumConf.merge(effects, {
+      db_mem: store?.syncNotified ? syncedDbMem() : defaultDbMem(),
+    })
+  }
+  await storeJson.merge(effects, { legacyDbMemChecked: true })
+}
+
 // The standard build's 2.1.1:13 and 2.1.3:1 steps, which this flavor's earlier releases never ran.
 const catchUpWithStandardBuild = async ({ effects }: MigrationOpts) => {
   await sdk.action.clearTask(effects, 'bitcoind:other-config')
-  // Start9's 2.1.4:6: the 2048 default of the StartOS 0.3.5 package (and of the standard build before 2.1.0:8) drops to
-  // the usual value, so the post-sync reduction can reclaim it.
-  const dbMem = (await fulcrumConf.read().once())?.db_mem
-  if (dbMem === 2048) {
-    await fulcrumConf.merge(effects, {
-      db_mem: (await storeJson.read().once())?.syncNotified
-        ? syncedDbMem()
-        : defaultDbMem(),
-    })
-  }
-  if (dbMem === undefined) {
+  if ((await fulcrumConf.read((c) => c.db_mem).once()) === undefined) {
     await fulcrumConf.merge(effects, {
       db_mem: (await storeJson.read().once())?.syncNotified
         ? syncedDbMem()
@@ -76,7 +80,10 @@ An index written by an early release of this package padded every header out to 
 Past the activation height the index contains extended headers that the standard build cannot read; it would stop on startup with a magic bytes mismatch and could not be recovered from the interface. Returning to the standard build is therefore blocked. To go back, remove this and reinstall the standard build, which rebuilds its index from scratch.`,
   },
   migrations: {
-    up: catchUpWithStandardBuild,
+    up: async (opts) => {
+      await catchUpWithStandardBuild(opts)
+      await lowerLegacyDbMem(opts.effects)
+    },
     //Refuse the reverse switch. Past the activation height the index holds extended headers the
     //unflavored build cannot read, so it would fail to start with no way to recover from the UI.
     down: IMPOSSIBLE,
@@ -85,8 +92,18 @@ Past the activation height the index contains extended headers that the standard
       //so there is no resync.
       //No `down`: omitting it leaves the reverse switch unavailable, which is what the index requires
       //past the activation height.
-      ['^2']: {
-        up: catchUpWithStandardBuild,
+      //The standard build lowered a legacy 2048 itself from 2.1.4:6, so only older ones need it here.
+      ['^2 && <2.1.4:6']: {
+        up: async (opts) => {
+          await catchUpWithStandardBuild(opts)
+          await lowerLegacyDbMem(opts.effects)
+        },
+      },
+      ['^2 && >=2.1.4:6']: {
+        up: async (opts) => {
+          await catchUpWithStandardBuild(opts)
+          await storeJson.merge(opts.effects, { legacyDbMemChecked: true })
+        },
       },
     },
   },

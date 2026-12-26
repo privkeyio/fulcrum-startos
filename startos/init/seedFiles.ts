@@ -12,6 +12,10 @@ export const seedFiles = sdk.setupOnInit(async (effects, kind) => {
   if ((await fulcrumConf.read((c) => c.anon_logs).once()) === undefined) {
     await fulcrumConf.merge(effects, { anon_logs: true })
   }
-  await storeJson.merge(effects, {})
+  // A new install has no legacy 2048 to lower, so a 2048 set later is the user's.
+  await storeJson.merge(
+    effects,
+    kind === 'install' ? { legacyDbMemChecked: true } : {},
+  )
   if (kind === 'restore') await resetSyncState(effects)
 })
