@@ -4,11 +4,26 @@ import { T } from '@start9labs/start-sdk'
 import { StringDecoder } from 'string_decoder'
 import { sdk } from './sdk'
 import { i18n } from './i18n'
-import { electrumPort, reindexRequest } from './utils'
+import { bounded, reindexRequest, unanswered } from './utils'
+import { electrumPort } from './utils'
+import {
+  forgetChain,
+  fulcrumHeight,
+  guardChain,
+  nodeHeight,
+  stampChain,
+} from './node'
 import { manifest as bitcoinManifest } from 'bitcoin-core-startos/startos/manifest'
-import { rpcHostId, rpcPort } from 'bitcoin-core-startos/startos/utils'
+import {
+  rpcHostId,
+  rpcLocalHostId,
+  rpcPort,
+  rpcPortLocal,
+  rpcVolumeId,
+} from 'bitcoin-core-startos/startos/utils'
 import { storeJson } from './fileModels/store.json'
 import {
+  bitcoindMountpoint,
   defaultDbMem,
   fulcrumConf,
   syncedDbMem,
@@ -22,6 +37,7 @@ async function discardIndex(effects: T.Effects) {
       force: true,
     })
   }
+  await forgetChain()
   if (
     (await fulcrumConf.read((c) => c.db_mem).once()) === syncedDbMem() &&
     syncedDbMem() < defaultDbMem()
@@ -34,6 +50,12 @@ async function discardIndex(effects: T.Effects) {
   }
   await storeJson.merge(effects, { syncNotified: false })
 }
+
+// Index Tip turns to failure when the index stays this many blocks behind the node this long. A new
+// block normally takes Fulcrum seconds; a stall (a stuck Controller, a node that stopped answering)
+// is what this catches, and a restart is what clears it.
+const BEHIND_BLOCKS = 3
+const BEHIND_MINUTES = 10
 
 export const main = sdk.setupMain(async ({ effects }) => {
   console.info(i18n('Starting Fulcrum'))
@@ -62,6 +84,15 @@ export const main = sdk.setupMain(async ({ effects }) => {
     })
     .const()
   await fulcrumConf.merge(effects, { bitcoind: bitcoindRpc ?? undefined })
+  // Bitcoin's REST on its bridge-only binding, for the checks that compare heights and chains.
+  const bitcoindRest = await sdk.host
+    .getBridgeAddress(effects, {
+      packageId: 'bitcoind',
+      hostId: rpcLocalHostId,
+      internalPort: rpcPortLocal,
+      ssl: false,
+    })
+    .const()
 
   // Consted *after* the merge above so that write is already part of the
   // captured value — consting first would see its own `bitcoind` write as a
@@ -79,6 +110,45 @@ export const main = sdk.setupMain(async ({ effects }) => {
   let converting = false
   // Clients can put text in the log once Fulcrum listens, and the index checks all run before that.
   let listening = false
+  // Fulcrum's last FATAL line, kept across respawns and cleared only by real progress, so a crash
+  // loop shows as a failure with its reason instead of "starting" forever. Ported from Paul Lamb's
+  // Fulcrum Pruned package (paulscode/fulcrum-pruned ce491a7).
+  let lastFatal: string | null = null
+  // The message can start on a later line than the FATAL: tag, so take the first one with text.
+  const noteFatal = (text: string) => {
+    const at = text.indexOf('FATAL: ')
+    if (at < 0) return
+    const message = text
+      .slice(at + 'FATAL: '.length)
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l !== '')
+    if (message) lastFatal = message.slice(0, 300)
+  }
+  const crashLoop = () =>
+    wrongChain
+      ? ({
+          result: 'failure',
+          message: i18n(
+            'The address index was built on another chain than the Bitcoin node now installed (${detail}), so Fulcrum cannot use it. Run Reindex to build a new index from this node.',
+            { detail: wrongChain },
+          ),
+        } as const)
+      : lastFatal
+        ? ({
+            result: 'failure',
+            message: i18n(
+              'Fulcrum keeps stopping: ${error} See the logs. If they report a corrupted database, run Reindex.',
+              { error: lastFatal },
+            ),
+          } as const)
+        : null
+  // Set when the chain guard finds the index was built on another chain than the node's.
+  let wrongChain: string | null = null
+  // Since when the index has been at least BEHIND_BLOCKS behind the node without moving, for the
+  // Index Tip check, and the index height it was last seen at.
+  let behindSince: number | null = null
+  let lastTip: number | null = null
 
   return sdk.Daemons.of(effects)
     .addDaemon('primary', {
@@ -87,23 +157,23 @@ export const main = sdk.setupMain(async ({ effects }) => {
         { imageId: 'main' },
         sdk.Mounts.of()
           .mountVolume({
-            volumeId: 'main',
+            volume: sdk.volumes.main,
             subpath: null,
             mountpoint: '/data',
             readonly: false,
           })
           .mountDependency<typeof bitcoinManifest>({
             dependencyId: 'bitcoind',
-            volumeId: 'main',
+            volumeId: rpcVolumeId,
             subpath: null,
-            mountpoint: '/mnt/bitcoind',
+            mountpoint: bitcoindMountpoint,
             readonly: true,
           }),
         'primary-sub',
       ),
       exec: {
         // The SDK calls fn on every respawn, so a restarted Fulcrum inherits no partial line or progress.
-        fn: async () => {
+        fn: async (_, signal) => {
           lastSyncLog = null
           missingBlockAt = 0
           converting = false
@@ -115,20 +185,47 @@ export const main = sdk.setupMain(async ({ effects }) => {
             store.syncNotified = false
             await rm(reindexRequest, { force: true })
           }
+          // Is the index still on the node's chain? Waits for the node when there is something to
+          // check, and changes nothing if it never answers. A mismatch is reported, not repaired:
+          // Fulcrum stops on it by itself, and Reindex builds a new index from this node.
+          if (bitcoindRest) {
+            const before = wrongChain
+            wrongChain = await guardChain(bitcoindRest, signal)
+            if (wrongChain && wrongChain !== before)
+              await sdk.notification.create(effects, {
+                level: 'warning',
+                title: i18n('Index on another chain'),
+                message: i18n(
+                  'The address index was built on another chain than the Bitcoin node now installed (${detail}), so Fulcrum cannot use it. Run Reindex to build a new index from this node.',
+                  { detail: wrongChain },
+                ),
+              })
+          }
+          if (signal.aborted) return null
           let pending = ''
           const decoder = new StringDecoder('utf8')
           return {
             command: ['Fulcrum', '--ts-format', 'none', '/data/fulcrum.conf'],
+            // Fulcrum logs to stdout; stderr carries signal and loader messages, and its fatal line.
+            onStderr: (chunk) => {
+              const text = Buffer.isBuffer(chunk)
+                ? chunk.toString('utf8')
+                : String(chunk)
+              console.error(text)
+              noteFatal(text)
+            },
             onStdout: (chunk) => {
               const lines = (pending + decoder.write(chunk)).split('\n')
               pending = lines.pop() ?? ''
               for (const line of lines) {
                 console.log(line)
+                noteFatal(line)
 
                 if (
                   line.includes('Service started, listening for connections')
                 ) {
                   listening = true
+                  lastFatal = null
                 }
 
                 // This build and the marketplace build can write incompatible header records, and neither
@@ -164,6 +261,16 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
                 if (line.startsWith('<Controller>')) {
                   lastSyncLog = line.slice('<Controller>'.length).trim()
+                  // Indexing or caught up: whatever stopped it before is behind it.
+                  if (/height: \d+, [\d.]+%|up-to-date/.test(line))
+                    lastFatal = null
+                  // A height Fulcrum has indexed from this node, which the chain record may be
+                  // stamped from. Fire and forget; it retries at the next line.
+                  const indexed =
+                    /height: (\d+), [\d.]+%/.exec(line) ??
+                    /Block height (\d+), up-to-date/.exec(line)
+                  if (indexed && bitcoindRest)
+                    stampChain(bitcoindRest, Number(indexed[1])).catch(() => {})
                 }
                 // Bitcoin's answer for a block it has not downloaded yet (29.x and later, then 28.x); Fulcrum retries every 2 s.
                 if (
@@ -193,6 +300,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
           if (result.result === 'success') return result
 
+          const failing = crashLoop()
+          if (failing) return failing
+
           if (converting) {
             return {
               result: 'loading',
@@ -214,6 +324,73 @@ export const main = sdk.setupMain(async ({ effects }) => {
       },
       requires: [],
     })
+    .addHealthCheck('index-tip', {
+      ready: {
+        display: i18n('Index Tip'),
+        // Only once Fulcrum serves: while it builds its index, Sync Progress reports.
+        fn: bounded(async () => {
+          if (!bitcoindRest)
+            return {
+              result: 'loading',
+              message: i18n(
+                "Could not compare Fulcrum's height with Bitcoin's",
+              ),
+            }
+          let node: number, height: number
+          try {
+            ;[node, height] = await Promise.all([
+              nodeHeight(bitcoindRest),
+              fulcrumHeight(),
+            ])
+          } catch {
+            return {
+              result: 'loading',
+              message: i18n(
+                "Could not compare Fulcrum's height with Bitcoin's",
+              ),
+            }
+          }
+          const behind = node - height
+          // A block indexed since the last run means Fulcrum is catching up, so the clock restarts.
+          if (lastTip !== null && height > lastTip) behindSince = null
+          lastTip = height
+          if (behind < BEHIND_BLOCKS) {
+            behindSince = null
+            return {
+              result: 'success',
+              message: i18n("At Bitcoin's tip, block ${height}", {
+                height: String(height),
+              }),
+            }
+          }
+          behindSince ??= Date.now()
+          const minutes = Math.floor((Date.now() - behindSince) / 60_000)
+          if (minutes < BEHIND_MINUTES)
+            return {
+              result: 'loading',
+              message: i18n(
+                'Catching up with Bitcoin: ${behind} blocks behind',
+                {
+                  behind: String(behind),
+                },
+              ),
+            }
+          return {
+            result: 'failure',
+            message: i18n(
+              'Fulcrum is ${behind} blocks behind Bitcoin (index at ${height}, Bitcoin at ${node}) and has not indexed a block for ${minutes} minutes. It may be stuck: restart it.',
+              {
+                behind: String(behind),
+                height: String(height),
+                node: String(node),
+                minutes: String(minutes),
+              },
+            ),
+          }
+        }, unanswered),
+      },
+      requires: ['primary'],
+    })
     .addHealthCheck('sync-progress', {
       ready: {
         display: i18n('Sync Progress'),
@@ -228,6 +405,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           )
 
           if (fulcrumReady.result === 'success') return fulcrumReady
+
+          const failing = crashLoop()
+          if (failing) return failing
 
           if (Date.now() - missingBlockAt < 30_000)
             return {
