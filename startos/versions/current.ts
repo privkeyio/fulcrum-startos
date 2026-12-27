@@ -49,6 +49,8 @@ Logs are anonymous by default: client IP addresses, Bitcoin addresses and transa
 
 A new Index Tip check fails when the index stays behind Bitcoin without indexing a block for 10 minutes, a crash loop now shows Fulcrum's last fatal error, and a notification warns if the node is now on another chain than the one the index was built on.
 
+Fulcrum now tells clients in \`server.features\` at which block the change to BLAKE2b took place, so a wallet or service can check which proof of work this server follows.
+
 ## What changed in 2.1.4:0
 
 Builds Fulcrum 2.1.4. Address history lookups now read uncached transaction hashes on a small pool of threads rather than one database read at a time, so a wallet with a long history loads faster.
