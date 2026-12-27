@@ -14,20 +14,27 @@ import {
   stampChain,
 } from './node'
 import {
-  cancelImport,
   clearFailedImport,
-  confirmImport,
   formatBytes,
-  importCancel,
-  importOutcome,
+  importError,
   importPending,
   importScript,
   importState,
-  previousIndex,
-  previousLatch,
-  recoverSwap,
-  rollBackImport,
+  nodeSynced,
+  snapshot,
 } from './snapshot'
+import {
+  canRollBack,
+  cancel as cancelImport,
+  confirm as confirmImport,
+  discard as discardImport,
+  discardAll,
+  dropPending,
+  recover as recoverImport,
+  rollBack as rollBackImport,
+  stateOf as importStateOf,
+  swap as swapImport,
+} from './snapshotState'
 import { manifest as bitcoinManifest } from 'bitcoin-core-startos/startos/manifest'
 import {
   rpcHostId,
@@ -45,16 +52,10 @@ import {
 } from './fileModels/fulcrum.conf'
 
 // The marker goes last, so an interrupted discard repeats on the next start. An index set aside
-// by a snapshot import, and the import itself, go too: the rebuild replaces both.
-async function discardIndex(effects: T.Effects) {
-  for (const entry of ['fulc2_db', 'latch', 'snapshot-import']) {
-    await rm(sdk.volumes.main.subpath(entry), {
-      recursive: true,
-      force: true,
-    })
-  }
-  await rm(previousIndex, { recursive: true, force: true })
-  await rm(previousLatch, { force: true })
+// by a snapshot import, and the import itself, go too: the rebuild replaces both. While the
+// importer may be running, an import not yet swapped in is left to it.
+async function discardIndex(effects: T.Effects, keepPending = false) {
+  await discardAll(snapshot, { keepPending })
   await forgetChain()
   if (
     (await fulcrumConf.read((c) => c.db_mem).once()) === syncedDbMem() &&
@@ -84,19 +85,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
   if (existsSync(reindexRequest)) {
     await discardIndex(effects)
     await rm(reindexRequest, { force: true })
-  }
-
-  // A snapshot import swap that stopped halfway is finished or undone before anything reads the
-  // index, and a cancel asked for while Fulcrum ran is carried out now that nothing uses its files.
-  await recoverSwap()
-  if (existsSync(importCancel)) {
-    const changed = await cancelImport()
-    if (changed) await forgetChain()
-    await sdk.notification.create(effects, {
-      level: 'info',
-      title: i18n('Snapshot import cancelled'),
-      message: i18n('The snapshot import was cancelled and its files deleted.'),
-    })
   }
 
   const store = await storeJson.read().once()
@@ -184,12 +172,39 @@ export const main = sdk.setupMain(async ({ effects }) => {
   let behindSince: number | null = null
   let lastTip: number | null = null
   // Set while an imported index is in place and Fulcrum has not yet indexed a block from it: the
-  // index set aside is deleted once it has, and put back if Fulcrum stops before that.
+  // index set aside is deleted once it has, and put back if Fulcrum cannot open the new one.
   let awaitingImport = false
-  let spawns = 0
+  // Fulcrum is loading its database: a fatal error now is about the index.
+  let loadingDb = false
+  // Why Fulcrum could not use the index it was given, seen in its last run.
+  let indexError: string | null = null
+  // Only an error about the index itself undoes an import. A bad Configure value, an
+  // out-of-memory kill or a node that is not answering stop Fulcrum just as well, and say
+  // nothing about the snapshot: Fulcrum restarts on it, and Cancel Snapshot Import is there to
+  // go back by hand.
+  const noteIndexError = (text: string) => {
+    if (text.includes('Loading database')) loadingDb = true
+    if (
+      text.includes('Storage: Will use') ||
+      text.includes('Storage: No additional threads') ||
+      text.includes('<Controller>')
+    )
+      loadingDb = false
+    const fatal = /(?:FATAL: |Caught exception: )\s*(\S[^\n]*)/.exec(text)
+    const aboutIndex =
+      /Incompatible database format|databaase corruption|database corruption|Magic bytes mismatch|header format stopped partway|Bitcoind reports genesis hash|Error opening .* database|column famil/.exec(
+        text,
+      )
+    if ((fatal && loadingDb) || aboutIndex)
+      indexError = (fatal?.[1] ?? aboutIndex![0]).trim().slice(0, 300)
+  }
+  // An imported index Fulcrum cannot open: the previous one goes back, or, on an install that had
+  // none, the import goes and Fulcrum builds its index from Bitcoin.
   const importFailed = async (error: string) => {
     awaitingImport = false
-    const restored = await rollBackImport()
+    const restored = canRollBack(snapshot)
+    if (restored) await rollBackImport(snapshot)
+    else await discardImport(snapshot)
     await forgetChain()
     await sdk.notification.create(effects, {
       level: 'warning',
@@ -205,11 +220,77 @@ export const main = sdk.setupMain(async ({ effects }) => {
           ),
     })
   }
+  // The swap waits for Bitcoin to be synced; this restart is asked for once per run.
+  let swapRestartAsked = false
 
   return (
     sdk.Daemons.of(effects)
-      // Import Index Snapshot, when requested: download, check, unpack and swap before Fulcrum starts.
-      .addOneshot('import', {
+      // Import Index Snapshot. Runs while Fulcrum is stopped: an operation a restart interrupted
+      // is finished first, then a cancel asked for during the trial, then the swap of an index
+      // the importer below has staged, once Bitcoin is synced.
+      .addOneshot('import-swap', {
+        subcontainer: null,
+        exec: {
+          fn: async () => {
+            let state = await recoverImport(snapshot)
+            if (state === 'rolled-back') await forgetChain()
+            if (existsSync(snapshot.cancel)) {
+              const done = await cancelImport(snapshot)
+              if (done !== 'dropped') await forgetChain()
+              await sdk.notification.create(effects, {
+                level: 'info',
+                title: i18n('Snapshot import cancelled'),
+                message:
+                  done === 'rolled-back'
+                    ? i18n(
+                        'The snapshot import was cancelled and the previous index put back.',
+                      )
+                    : done === 'discarded'
+                      ? i18n(
+                          'The snapshot import was cancelled and the imported index deleted. Fulcrum builds its index from Bitcoin.',
+                        )
+                      : i18n(
+                          'The snapshot import was cancelled and its files deleted.',
+                        ),
+              })
+              return null
+            }
+            if (state === 'staged') {
+              // Bitcoin can take a moment to answer after a restart.
+              for (let i = 0; i < 12; i++) {
+                if (await nodeSynced(bitcoindRest)) {
+                  await swapImport(snapshot)
+                  state = 'trial'
+                  break
+                }
+                await new Promise((resolve) => setTimeout(resolve, 5_000))
+              }
+            }
+            if (state !== 'trial') return null
+            // A new index, built elsewhere: nothing recorded about the old one holds. Repeated on
+            // every start until Fulcrum has opened it, which changes nothing the second time.
+            awaitingImport = true
+            await forgetChain()
+            if (
+              conf?.db_mem === syncedDbMem() &&
+              syncedDbMem() < defaultDbMem()
+            )
+              await fulcrumConf.merge(
+                effects,
+                { db_mem: defaultDbMem() },
+                { allowWriteAfterConst: true },
+              )
+            await storeJson.merge(effects, { syncNotified: false })
+            store.syncNotified = false
+            return null
+          },
+        },
+        requires: [],
+      })
+      // Downloads, checks and unpacks a requested snapshot in the tools image while Fulcrum keeps
+      // serving, and restarts the service for the swap once the index is staged and Bitcoin is
+      // synced. Between runs it looks for a request, a failure or a cancel about every 30 seconds.
+      .addDaemon('importer', {
         subcontainer: sdk.SubContainer.of(
           effects,
           { imageId: 'tools' },
@@ -222,48 +303,50 @@ export const main = sdk.setupMain(async ({ effects }) => {
           'import-sub',
         ),
         exec: {
-          fn: async () =>
-            importPending() ? { command: ['bash', '-c', importScript] } : null,
-        },
-        requires: [],
-      })
-      .addOneshot('import-done', {
-        subcontainer: null,
-        exec: {
           fn: async () => {
-            const outcome = await importOutcome()
-            if (!outcome) return null
-            if (outcome.ok) {
-              // A new index, built elsewhere: nothing recorded about the old one holds. Repeated on
-              // every start until Fulcrum has opened it, which changes nothing the second time.
-              awaitingImport = true
-              await forgetChain()
-              if (
-                conf?.db_mem === syncedDbMem() &&
-                syncedDbMem() < defaultDbMem()
-              )
-                await fulcrumConf.merge(
-                  effects,
-                  { db_mem: defaultDbMem() },
-                  { allowWriteAfterConst: true },
-                )
-              await storeJson.merge(effects, { syncNotified: false })
-              store.syncNotified = false
+            const state = importStateOf(snapshot)
+            // A cancel during the trial waits for the restart the action asked for.
+            if (existsSync(snapshot.cancel) && state !== 'trial') {
+              await dropPending(snapshot)
+              await sdk.notification.create(effects, {
+                level: 'info',
+                title: i18n('Snapshot import cancelled'),
+                message: i18n(
+                  'The snapshot import was cancelled and its files deleted.',
+                ),
+              })
               return null
             }
-            await sdk.notification.create(effects, {
-              level: 'warning',
-              title: i18n('Snapshot import failed'),
-              message: i18n(
-                'The index snapshot was not imported: ${error} The current index is unchanged.',
-                { error: outcome.error },
-              ),
-            })
-            await clearFailedImport()
-            return null
+            const error = await importError()
+            if (error !== null) {
+              await sdk.notification.create(effects, {
+                level: 'warning',
+                title: i18n('Snapshot import failed'),
+                message: i18n(
+                  'The index snapshot was not imported: ${error} The current index is unchanged.',
+                  { error },
+                ),
+              })
+              await clearFailedImport()
+              return null
+            }
+            if (state === 'staged') {
+              if (!swapRestartAsked && (await nodeSynced(bitcoindRest))) {
+                swapRestartAsked = true
+                await sdk.restart(effects)
+              }
+              return null
+            }
+            return importPending()
+              ? { command: ['bash', '-c', importScript] }
+              : null
           },
         },
-        requires: ['import'],
+        ready: {
+          display: null,
+          fn: () => ({ result: 'success', message: null }),
+        },
+        requires: ['import-swap'],
       })
       .addDaemon('primary', {
         subcontainer: sdk.SubContainer.of(
@@ -292,19 +375,23 @@ export const main = sdk.setupMain(async ({ effects }) => {
             missingBlockAt = 0
             converting = false
             listening = false
-            spawns += 1
-            // Fulcrum stopped before it indexed a block from the imported index: put the old one back.
-            if (awaitingImport && (spawns > 1 || unreadableIndex)) {
+            // Fulcrum could not open the imported index: put the old one back. Any other stop
+            // leaves the import in place, and Fulcrum starts on it again.
+            if (awaitingImport && (indexError || unreadableIndex)) {
+              const error =
+                indexError ??
+                lastFatal ??
+                'Magic bytes mismatch for DB fulc2_db'
               unreadableIndex = false
-              await importFailed(
-                lastFatal ?? i18n('it stopped before indexing a block'),
-              )
+              await importFailed(error)
               lastFatal = null
             }
+            indexError = null
+            loadingDb = false
             if (unreadableIndex) {
               unreadableIndex = false
               await writeFile(reindexRequest, '')
-              await discardIndex(effects)
+              await discardIndex(effects, true)
               store.syncNotified = false
               await rm(reindexRequest, { force: true })
             }
@@ -336,6 +423,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
                   : String(chunk)
                 console.error(text)
                 noteFatal(text)
+                if (awaitingImport && !listening) noteIndexError(text)
               },
               onStdout: (chunk) => {
                 const lines = (pending + decoder.write(chunk)).split('\n')
@@ -343,6 +431,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
                 for (const line of lines) {
                   console.log(line)
                   noteFatal(line)
+                  if (awaitingImport && !listening) noteIndexError(line)
 
                   if (
                     line.includes('Service started, listening for connections')
@@ -389,7 +478,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
                     // The imported index works: the one set aside can go.
                     if (awaitingImport && indexing.test(line)) {
                       awaitingImport = false
-                      confirmImport()
+                      confirmImport(snapshot)
                         .then(() =>
                           sdk.notification.create(effects, {
                             level: 'success',
@@ -461,7 +550,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
             return result
           },
         },
-        requires: ['import-done'],
+        requires: ['import-swap'],
       })
       .addHealthCheck('index-tip', {
         ready: {
@@ -543,34 +632,50 @@ export const main = sdk.setupMain(async ({ effects }) => {
               },
             )
 
-            if (fulcrumReady.result === 'success') return fulcrumReady
-
+            // The download runs while Fulcrum serves, so its progress shows either way.
             const importing = await importState()
-            if (importing && (importing.phase !== 'opening' || !lastSyncLog))
-              return {
-                result: 'loading',
-                message:
-                  importing.phase === 'downloading'
-                    ? importing.total
+            const importMessage = !importing
+              ? null
+              : importing.phase === 'downloading'
+                ? importing.total
+                  ? i18n(
+                      'Importing index snapshot: downloading (${size} of ${total})',
+                      {
+                        size: formatBytes(importing.bytes),
+                        total: formatBytes(importing.total),
+                      },
+                    )
+                  : i18n(
+                      'Importing index snapshot: downloading (${size} on disk)',
+                      { size: formatBytes(importing.bytes) },
+                    )
+                : importing.phase === 'verifying'
+                  ? i18n('Importing index snapshot: checking its SHA-256')
+                  : importing.phase === 'extracting'
+                    ? i18n('Importing index snapshot: unpacking')
+                    : importing.phase === 'ready'
                       ? i18n(
-                          'Importing index snapshot: downloading (${size} of ${total})',
-                          {
-                            size: formatBytes(importing.bytes),
-                            total: formatBytes(importing.total),
-                          },
+                          'Index snapshot unpacked: Fulcrum restarts on it once Bitcoin is synced',
                         )
                       : i18n(
-                          'Importing index snapshot: downloading (${size} on disk)',
-                          { size: formatBytes(importing.bytes) },
+                          'Importing index snapshot: waiting for Fulcrum to open the new index',
                         )
-                    : importing.phase === 'verifying'
-                      ? i18n('Importing index snapshot: checking its SHA-256')
-                      : importing.phase === 'opening'
-                        ? i18n(
-                            'Importing index snapshot: waiting for Fulcrum to open the new index',
-                          )
-                        : i18n('Importing index snapshot: unpacking'),
-              }
+
+            if (fulcrumReady.result === 'success')
+              return importMessage
+                ? {
+                    result: 'success',
+                    message: i18n('Fulcrum is synced. ${status}', {
+                      status: importMessage,
+                    }),
+                  }
+                : fulcrumReady
+
+            if (
+              importMessage &&
+              (importing?.phase !== 'opening' || !lastSyncLog)
+            )
+              return { result: 'loading', message: importMessage }
 
             const failing = crashLoop()
             if (failing) return failing

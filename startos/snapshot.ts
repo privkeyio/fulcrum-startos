@@ -1,95 +1,114 @@
 import { existsSync } from 'fs'
-import { readdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
+import { readdir, readFile, rm, stat } from 'fs/promises'
 import { sdk } from './sdk'
+import { rest } from './node'
+import { paths } from './snapshotState'
 
-// Import Index Snapshot: the action leaves a request in `snapshot-import/` and restarts Fulcrum.
-// Before Fulcrum starts, the `import` oneshot downloads the archive in the tools image, checks it
-// against the SHA-256 the user gave, unpacks and checks it, moves the current index aside and the
-// new one in, and writes `.imported` right after the move. Fulcrum then starts on the new index:
-// once it indexes a block from it, the previous index is deleted; if it stops before that, the
-// previous index is put back. The script never exits with an error, so a failed import leaves the
-// service running on its current index.
+// Import Index Snapshot: the action leaves a request in `snapshot-import/`. While Fulcrum keeps
+// serving from its current index, the `importer` daemon runs the script below in the tools image:
+// it downloads the archive, checks it against the SHA-256 the user gave, unpacks and checks it,
+// and leaves the index in `snapshot-import/staged` with a `.ready` marker. Once Bitcoin is synced,
+// the service restarts, and before Fulcrum starts the swap puts the staged index in place and
+// keeps the one in use as `fulc2_db.previous` (snapshotState.ts). Fulcrum is offline only for that
+// restart and while it catches up from the snapshot. Once it indexes a block from the new index,
+// the previous one is deleted; if it cannot open the new index, the previous one goes back.
 
-export const importDir = sdk.volumes.main.subpath('snapshot-import')
-export const importRequest = `${importDir}/.request`
-export const importSource = `${importDir}/.source`
-export const importSha256 = `${importDir}/.sha256`
-export const importCancel = `${importDir}/.cancel`
-const importPhase = `${importDir}/.phase`
-const importTotal = `${importDir}/.total`
-const importError = `${importDir}/.error`
-const importDone = `${importDir}/.imported`
-const downloadDir = `${importDir}/dl`
-
-const index = sdk.volumes.main.subpath('fulc2_db')
-const latch = sdk.volumes.main.subpath('latch')
-/** Where the index in use goes while the imported one is tried. Excluded from backups. */
-export const previousIndex = sdk.volumes.main.subpath('fulc2_db.previous')
-export const previousLatch = sdk.volumes.main.subpath('latch.previous')
+export const snapshot = paths(sdk.volumes.main.path)
 
 /** Free space the import always leaves on the volume, in bytes. */
 export const RESERVE_BYTES = 10_000_000_000
+/** The largest .torrent file accepted: a 200 GB archive in 16 MiB pieces needs about 250 kB. */
+const MAX_TORRENT_BYTES = 10_000_000
 
-/** The script run in the tools image, with the main volume at /data. */
+/** The script run in the tools image, with the main volume at /data. It always exits 0. */
 export const importScript = `set -u -o pipefail
 D=/data/snapshot-import
 RESERVE=${RESERVE_BYTES}
+CHILD=
+# The download and the unpack run in their own process group (see guarded), which a SIGTERM to
+# this shell does not reach: stop it here, and leave the files for the next start to resume.
+trap '[ -n "$CHILD" ] && kill -TERM -- "-$CHILD" 2>/dev/null; exit 0' TERM INT
 phase() { printf '%s' "$1" > "$D/.phase"; echo "snapshot import: $1"; }
 fail() { echo "snapshot import failed: $1"; rm -rf "$D/x"; printf '%s' "$1" > "$D/.error"; exit 0; }
+cancelled() { echo "snapshot import: cancelled"; rm -rf "$D/x"; exit 0; }
 avail() { df -B1 --output=avail /data | tail -1 | tr -d ' '; }
 gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1e9 }'; }
+# A size from the network is only used if it is plain digits, and never reaches $(( )) otherwise:
+# bash runs command substitutions inside arithmetic. Anything else counts as unknown.
+size() { [[ "$1" =~ ^[0-9]{1,15}$ ]] && printf '%s' "$((10#$1))"; }
+# https only, also after a redirect.
+CURL=(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 30)
 # Runs a command in its own process group and stops the whole group if free space drops below the
-# reserve, so a download or an unpack never fills the disk. Returns 99 when it did that.
+# reserve (returns 99) or the import is cancelled (returns 98).
 guarded() {
   setsid "$@" &
-  local pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(avail)" -lt "$RESERVE" ]; then
-      kill -TERM -- "-$pid" 2>/dev/null
-      wait "$pid"
-      return 99
+  CHILD=$!
+  local rc
+  while kill -0 "$CHILD" 2>/dev/null; do
+    if [ -e "$D/.cancel" ]; then rc=98; elif [ "$(avail)" -lt "$RESERVE" ]; then rc=99; else rc=; fi
+    if [ -n "$rc" ]; then
+      kill -TERM -- "-$CHILD" 2>/dev/null
+      wait "$CHILD"
+      CHILD=
+      return "$rc"
     fi
     sleep 2
   done
-  wait "$pid"
-  local rc=$?
+  wait "$CHILD"
+  rc=$?
+  CHILD=
   # Filled up between two looks: the same as being stopped for it.
   if [ "$rc" != 0 ] && [ "$(avail)" -lt "$RESERVE" ]; then return 99; fi
   return "$rc"
 }
 nospace() {
-  rm -rf "$D/x" "$D/dl" "$D/.downloaded" "$D/.total"
+  rm -rf "$D/x" "$D/dl" "$D/.downloaded" "$D/.total" "$D/.checked"
   fail "free space fell below $(gb "$RESERVE") while $1, so it was stopped and its files were deleted. Free some space and run the action again."
 }
-[ -e "$D/.imported" ] && exit 0
+stopped() {
+  [ "$1" = 98 ] && cancelled
+  [ "$1" = 99 ] && nospace "$2"
+}
+[ -e "$D/.cancel" ] && cancelled
+[ -e "$D/.ready" ] && exit 0
 SRC=$(cat "$D/.source")
 SUM=$(tr 'A-F' 'a-f' < "$D/.sha256")
-# A partial download is resumed only for the same source.
-if [ "$(cat "$D/dl/.src" 2>/dev/null)" != "$SRC" ]; then
-  rm -rf "$D/dl" "$D/.downloaded" "$D/.total"
+# A download is kept for the same source only. The files that describe it stay outside dl/, where a
+# torrent cannot write a file of the same name.
+if [ "$(cat "$D/.src" 2>/dev/null)" != "$SRC" ]; then
+  rm -rf "$D/dl" "$D/.downloaded" "$D/.total" "$D/.checked" "$D/meta.torrent"
 fi
 F=$(cat "$D/.downloaded" 2>/dev/null)
 # A finished download whose archive has since gone: start it again rather than fail every time.
 if [ -n "$F" ] && [ ! -f "$F" ]; then
   echo "snapshot import: the downloaded archive is missing, downloading it again"
-  rm -rf "$D/dl" "$D/.downloaded" "$D/.total"
+  rm -rf "$D/dl" "$D/.downloaded" "$D/.total" "$D/.checked"
   F=
 fi
 mkdir -p "$D/dl"
-printf '%s' "$SRC" > "$D/dl/.src"
+printf '%s' "$SRC" > "$D/.src"
 if [ -z "$F" ]; then
   phase downloading
   TOTAL=
+  RANGES=
   case "$SRC" in
     magnet:*) ;;
     *.torrent|*.torrent\\?*)
-      curl -fsSL --connect-timeout 30 --max-time 300 -o "$D/dl/.meta.torrent" "$SRC" \\
-        || fail "the .torrent file could not be downloaded"
-      TOTAL=$(aria2c -S "$D/dl/.meta.torrent" | sed -n 's/^Total Length: .*(\\([0-9,]*\\)).*/\\1/p' | tr -d ',')
+      rm -f "$D/meta.torrent"
+      guarded "\${CURL[@]}" --max-time 300 --max-filesize ${MAX_TORRENT_BYTES} -o "$D/meta.torrent" "$SRC"
+      rc=$?
+      stopped "$rc" "downloading the .torrent"
+      [ "$rc" = 0 ] || fail "the .torrent file could not be downloaded (curl exit code $rc)"
+      # A bencoded dictionary with an info key, and nothing aria2 would take for a metalink.
+      [ "$(stat -c %s "$D/meta.torrent")" -le ${MAX_TORRENT_BYTES} ] && [ "$(head -c 1 "$D/meta.torrent")" = d ] \\
+        && grep -qa '4:infod' "$D/meta.torrent" || fail "the file at that URL is not a .torrent"
+      LEN=$(aria2c -S "$D/meta.torrent" 2>/dev/null | sed -n 's/^Total Length: .*(\\([0-9,]*\\)).*/\\1/p' | tr -d ',' | head -1)
+      [ -n "$LEN" ] || fail "the file at that URL is not a .torrent"
+      TOTAL=$(size "$LEN")
       ;;
     *)
-      HEAD=$(curl -fsSIL --connect-timeout 30 --max-time 60 "$SRC" | tr -d '\\r')
-      TOTAL=$(printf '%s\\n' "$HEAD" | awk 'tolower($1) == "content-length:" { v = $2 } END { print v }')
+      HEAD=$("\${CURL[@]}" -I --max-time 60 "$SRC" | tr -d '\\r')
+      TOTAL=$(size "$(printf '%s\\n' "$HEAD" | awk 'tolower($1) == "content-length:" { v = $2 } END { print v }')")
       RANGES=$(printf '%s\\n' "$HEAD" | awk 'tolower($1) == "accept-ranges:" { v = tolower($2) } END { print v }')
       ;;
   esac
@@ -101,24 +120,26 @@ if [ -z "$F" ]; then
   fi
   case "$SRC" in
     magnet:*|*.torrent|*.torrent\\?*)
-      if [ -f "$D/dl/.meta.torrent" ]; then T="$D/dl/.meta.torrent"; else T="$SRC"; fi
-      guarded aria2c --dir="$D/dl" --seed-time=0 --follow-torrent=mem --file-allocation=none \\
-        --auto-file-renaming=false --allow-overwrite=true --bt-stop-timeout=1800 \\
-        --summary-interval=300 --console-log-level=warn --max-upload-limit=1M "$T"
+      # -T reads the file as a torrent only; aria2 would otherwise also accept a metalink.
+      if [ -f "$D/meta.torrent" ]; then T=(-T "$D/meta.torrent"); else T=("$SRC"); fi
+      guarded aria2c --dir="$D/dl" --seed-time=0 --follow-torrent=mem --follow-metalink=false \\
+        --file-allocation=none --auto-file-renaming=false --allow-overwrite=true --bt-stop-timeout=1800 \\
+        --summary-interval=300 --console-log-level=warn --max-upload-limit=1M "\${T[@]}"
       rc=$?
-      [ "$rc" = 99 ] && nospace "downloading"
+      stopped "$rc" "downloading"
       [ "$rc" = 0 ] || fail "the BitTorrent download did not complete"
       ;;
     *)
       rc=1
       for try in 1 2 3 4 5 6; do
         # Without range support a resume would append the whole file again, so start over.
-        if [ "$RANGES" = bytes ]; then RESUME="--continue-at -"; else RESUME=; rm -f "$D/dl/snapshot"; fi
-        guarded curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 300 \\
-          $RESUME -o "$D/dl/snapshot" "$SRC"
+        if [ "$RANGES" = bytes ]; then RESUME=(--continue-at -); else RESUME=(); rm -f "$D/dl/snapshot"; fi
+        guarded "\${CURL[@]}" --speed-limit 1024 --speed-time 300 "\${RESUME[@]}" -o "$D/dl/snapshot" "$SRC"
         rc=$?
-        [ "$rc" = 99 ] && nospace "downloading"
+        stopped "$rc" "downloading"
         [ "$rc" = 0 ] && break
+        # 1: a redirect away from https. 3: a malformed URL. Neither gets better with a retry.
+        if [ "$rc" = 1 ] || [ "$rc" = 3 ]; then break; fi
         # 33: the server refused the range after all. Drop the partial file and download it whole.
         if [ "$rc" = 33 ]; then RANGES=none; fi
         echo "snapshot import: the download stopped (curl $rc), retrying"
@@ -127,18 +148,31 @@ if [ -z "$F" ]; then
       [ "$rc" = 0 ] || fail "the https download did not complete (curl exit code $rc)"
       ;;
   esac
-  F=$(find "$D/dl" -type f ! -name '*.aria2' ! -name '.meta.torrent' ! -name '.src' -printf '%s %p\\n' | sort -n | tail -1 | cut -d' ' -f2-)
+  F=$(find "$D/dl" -type f ! -name '*.aria2' -printf '%s %p\\n' | sort -n | tail -1 | cut -d' ' -f2-)
   [ -n "$F" ] || fail "the download left no file"
   printf '%s' "$F" > "$D/.downloaded"
 fi
 phase verifying
-GOT=$(sha256sum "$F" | cut -d' ' -f1)
+# The hash of an unchanged archive is not computed twice: a mistyped SHA-256 costs one more run of
+# the action, not the download or another pass over it.
+KEY="$(stat -c '%s %Y' "$F") $F"
+GOT=
+if [ "$(sed -n 1p "$D/.checked" 2>/dev/null)" = "$KEY" ]; then GOT=$(sed -n 2p "$D/.checked"); fi
+if ! [[ "$GOT" =~ ^[0-9a-f]{64}$ ]]; then
+  rm -f "$D/.checked" "$D/.sum"
+  guarded bash -c 'sha256sum "$1" > "$2"' _ "$F" "$D/.sum"
+  rc=$?
+  stopped "$rc" "checking the SHA-256"
+  [ "$rc" = 0 ] || fail "the downloaded archive could not be read"
+  GOT=$(cut -d' ' -f1 "$D/.sum")
+  rm -f "$D/.sum"
+  printf '%s\\n%s\\n' "$KEY" "$GOT" > "$D/.checked"
+fi
 if [ "$GOT" != "$SUM" ]; then
-  rm -rf "$D/dl" "$D/.downloaded" "$D/.total"
-  fail "its SHA-256 is $GOT, not $SUM. The download was deleted."
+  fail "its SHA-256 is $GOT, not $SUM. The download is kept: if the SHA-256 was mistyped, run Import Index Snapshot again with the same source and the right one, and nothing is downloaded again. Cancel Snapshot Import deletes it."
 fi
 phase extracting
-rm -rf "$D/x"
+rm -rf "$D/x" "$D/staged"
 mkdir -p "$D/x"
 case "$(head -c 4 "$F" | od -An -tx1 | tr -d ' \\n')" in
   28b52ffd) guarded bash -c 'zstd -d -c "$1" | tar -x --no-same-owner -C "$2"' _ "$F" "$D/x" ;;
@@ -146,164 +180,118 @@ case "$(head -c 4 "$F" | od -An -tx1 | tr -d ' \\n')" in
   *) guarded tar -x --no-same-owner -f "$F" -C "$D/x" ;;
 esac
 rc=$?
-[ "$rc" = 99 ] && nospace "unpacking"
+stopped "$rc" "unpacking"
 [ "$rc" = 0 ] || fail "the archive could not be unpacked (zstd, gzip or plain tar)"
 DB=$(find "$D/x" -maxdepth 4 -type d -name fulc2_db | head -1)
 [ -n "$DB" ] || fail "the archive holds no fulc2_db directory"
 # Only plain files and directories: a link or a device in the index could reach outside it.
 BAD=$(find "$DB" ! -type f ! -type d -print -quit)
 [ -z "$BAD" ] || fail "the archive's fulc2_db holds something other than files and directories (\${BAD#"$D/x/"})"
-L="$(dirname "$DB")/latch"
-if [ -e "$L" ] || [ -L "$L" ]; then
-  [ -f "$L" ] && [ ! -L "$L" ] || fail "the archive's latch is not a plain file"
-fi
 # A RocksDB database: CURRENT names a manifest that is there. An empty directory is not an index.
 M=$(head -c 64 "$DB/CURRENT" 2>/dev/null | tr -d '\\n')
 case "$M" in MANIFEST-[0-9]*) ;; *) M= ;; esac
 [ -n "$M" ] && [ -f "$DB/$M" ] || fail "the archive's fulc2_db is not a Fulcrum database (no CURRENT and manifest)"
-phase swapping
-rm -rf /data/fulc2_db.previous /data/latch.previous
-if [ -e /data/fulc2_db ]; then
-  mv /data/fulc2_db /data/fulc2_db.previous || fail "the current index could not be moved aside"
-fi
-if [ -e /data/latch ]; then
-  mv /data/latch /data/latch.previous || {
-    mv /data/fulc2_db.previous /data/fulc2_db 2>/dev/null
-    fail "the current latch could not be moved aside"
-  }
-fi
-if ! mv "$DB" /data/fulc2_db; then
-  rm -rf /data/fulc2_db
-  [ -e /data/fulc2_db.previous ] && mv /data/fulc2_db.previous /data/fulc2_db
-  [ -e /data/latch.previous ] && mv /data/latch.previous /data/latch
-  fail "the new index could not be moved into place; the current one was put back"
-fi
-if [ -e "$L" ]; then mv "$L" /data/latch; fi
-printf '' > "$D/.imported"
+mv "$DB" "$D/staged" || fail "the unpacked index could not be moved into place"
 sync
-rm -rf "$D/x" "$D/dl" "$D/.downloaded" "$D/.total"
-phase opening
+printf '' > "$D/.ready"
+rm -rf "$D/x" "$D/dl" "$D/.downloaded" "$D/.total" "$D/.checked" "$D/.src" "$D/meta.torrent"
+phase ready
 `
 
 export type ImportState =
   | { phase: 'downloading'; bytes: number; total: number | null }
-  | { phase: 'verifying' | 'extracting' | 'swapping' | 'opening' }
+  | { phase: 'verifying' | 'extracting' | 'ready' | 'opening' }
   | null
 
 /** Bytes on disk under the download directory: a torrent writes a sparse file. */
 async function bytesOnDisk(dir: string): Promise<number> {
   let total = 0
   for (const name of await readdir(dir).catch(() => [] as string[])) {
-    if (name.endsWith('.aria2') || name.startsWith('.')) continue
+    if (name.endsWith('.aria2')) continue
     const st = await stat(`${dir}/${name}`).catch(() => null)
     if (st?.isFile()) total += st.blocks * 512
+    else if (st?.isDirectory()) total += await bytesOnDisk(`${dir}/${name}`)
   }
   return total
 }
 
 /** The import under way, for Sync Progress, or null. */
 export async function importState(): Promise<ImportState> {
-  if (existsSync(importDone)) return { phase: 'opening' }
-  if (!existsSync(importRequest)) return null
-  const phase = (await readFile(importPhase, 'utf8').catch(() => '')).trim()
+  if (existsSync(snapshot.trial)) return { phase: 'opening' }
+  if (existsSync(snapshot.ready)) return { phase: 'ready' }
   if (
-    phase === 'verifying' ||
-    phase === 'extracting' ||
-    phase === 'swapping' ||
-    phase === 'opening'
+    !existsSync(snapshot.request) ||
+    existsSync(snapshot.error) ||
+    existsSync(snapshot.cancel)
   )
-    return { phase }
-  const total = Number(await readFile(importTotal, 'utf8').catch(() => ''))
+    return null
+  const phase = (await readFile(snapshot.phase, 'utf8').catch(() => '')).trim()
+  if (phase === 'verifying' || phase === 'extracting') return { phase }
+  const total = Number(await readFile(snapshot.total, 'utf8').catch(() => ''))
   return {
     phase: 'downloading',
-    bytes: await bytesOnDisk(downloadDir),
+    bytes: await bytesOnDisk(snapshot.download),
     total: total > 0 ? total : null,
   }
 }
 
-/**
- * What the last import run ended with: 'swapped' once the new index is in place (and until
- * Fulcrum has opened it), an error, or null if no run ended.
- */
-export async function importOutcome(): Promise<
-  { ok: true } | { ok: false; error: string } | null
-> {
-  if (existsSync(importDone)) return { ok: true }
-  if (!existsSync(importRequest)) return null
-  if (existsSync(importError))
-    return {
-      ok: false,
-      error: (await readFile(importError, 'utf8').catch(() => '')).trim(),
-    }
-  return null
-}
-
-/** Whether the run should be skipped: nothing requested, already swapped, or cancelled. */
+/** Whether the script has work to do: requested, not finished, failed or cancelled. */
 export const importPending = () =>
-  existsSync(importRequest) &&
-  !existsSync(importDone) &&
-  !existsSync(importCancel)
+  existsSync(snapshot.request) &&
+  !existsSync(snapshot.ready) &&
+  !existsSync(snapshot.trial) &&
+  !existsSync(snapshot.swapping) &&
+  !existsSync(snapshot.rollingBack) &&
+  !existsSync(snapshot.error) &&
+  !existsSync(snapshot.cancel)
+
+/** The error the script stopped on, if it did. */
+export const importError = async () =>
+  existsSync(snapshot.error)
+    ? (await readFile(snapshot.error, 'utf8').catch(() => '')).trim()
+    : null
 
 /** Clears a failed request; the download is kept for a retry with the same source. */
 export async function clearFailedImport() {
-  for (const f of [importRequest, importError, importPhase])
+  for (const f of [snapshot.request, snapshot.error, snapshot.phase])
     await rm(f, { force: true })
 }
 
-/**
- * Repairs a swap that stopped halfway, before anything else looks at the index. The script
- * moves the index aside, moves the new one in and then writes `.imported`: with the index
- * gone, the previous one goes back; with a new one in place, the swap is marked done.
- */
-export async function recoverSwap() {
-  if (!existsSync(previousIndex) || existsSync(importDone)) return
-  if (existsSync(index)) {
-    await writeFile(importDone, '')
-    return
-  }
-  await rename(previousIndex, index)
-  if (existsSync(previousLatch)) await rename(previousLatch, latch)
-}
-
-/** Fulcrum has indexed from the new index: the previous one and the import's files go. */
-export async function confirmImport() {
-  await rm(previousIndex, { recursive: true, force: true })
-  await rm(previousLatch, { force: true })
-  await rm(importDir, { recursive: true, force: true })
-}
-
-/**
- * Undoes a swap Fulcrum could not use: the new index goes and the previous one comes back.
- * Returns whether there was a previous index to put back.
- */
-export async function rollBackImport(): Promise<boolean> {
-  await rm(index, { recursive: true, force: true })
-  await rm(latch, { force: true })
-  const restored = existsSync(previousIndex)
-  if (restored) {
-    await rename(previousIndex, index)
-    if (existsSync(previousLatch)) await rename(previousLatch, latch)
-  }
-  await rm(importDir, { recursive: true, force: true })
-  return restored
-}
+/** Whether an import has been asked for and not finished, failed or been cancelled. */
+export const importUnderWay = () =>
+  existsSync(snapshot.request) ||
+  existsSync(snapshot.ready) ||
+  existsSync(snapshot.trial) ||
+  existsSync(snapshot.swapping) ||
+  existsSync(snapshot.rollingBack) ||
+  existsSync(snapshot.previous)
 
 /** Whether there is anything a cancel would remove. */
 export const importInProgress = () =>
-  existsSync(importDir) || existsSync(previousIndex)
+  existsSync(snapshot.dir) || existsSync(snapshot.previous)
 
 /**
- * Cancels the import while Fulcrum is not running: before the swap, its files are deleted;
- * after it, the previous index is put back. Returns whether the index changed.
+ * Whether Bitcoin has validated every block it knows of. The swap waits for it: on a node still
+ * below the snapshot's height, Fulcrum would take the difference for a reorg and undo blocks of
+ * the imported index. The usual initialblockdownload flag stays set on a chain with slow blocks,
+ * so it is not used.
  */
-export async function cancelImport(): Promise<boolean> {
-  await recoverSwap()
-  if (existsSync(importDone)) {
-    await rollBackImport()
-    return true
+export async function nodeSynced(address: string | null): Promise<boolean> {
+  if (!address) return false
+  try {
+    const { blocks, headers } = await rest<{
+      blocks?: unknown
+      headers?: unknown
+    }>(address, 'chaininfo.json')
+    return (
+      typeof blocks === 'number' &&
+      typeof headers === 'number' &&
+      blocks > 0 &&
+      blocks >= headers
+    )
+  } catch {
+    return false
   }
-  await rm(importDir, { recursive: true, force: true })
-  return false
 }
 
 export const formatBytes = (n: number) =>
