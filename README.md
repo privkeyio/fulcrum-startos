@@ -47,7 +47,7 @@ The image is built from source out of the `fulcrum` submodule at pack time, usin
 | Command       | `Fulcrum` against the config file, with log timestamps suppressed |
 | Subcontainer  | `primary-sub` — the `primary` daemon, and the one to `attach` to  |
 
-The Import Index Snapshot action runs in a second image, `tools` (Debian with aria2, curl, zstd and tar, built from `assets/tools`), as the `import` oneshot before Fulcrum starts. Fulcrum's own image is untouched.
+The Import Index Snapshot action downloads in a second image, `tools` (Debian 13 like Fulcrum's, with aria2, curl, zstd and tar, built from `assets/tools`), as the `importer` daemon beside Fulcrum. Fulcrum's own image is untouched.
 
 Log timestamps are turned off because StartOS adds its own; leaving both produces two on every line.
 
@@ -63,7 +63,7 @@ Only Bitcoin's `public` volume, which holds a copy of its RPC cookie, is mounted
 
 `chain.json` records which chain the index was built on (the genesis hash, and the hash at block 961640 once the index has passed it), for the chain guard described under [Health Checks](#health-checks). It is written only from heights Fulcrum has indexed, and removed with the index.
 
-A snapshot import keeps its request, download and state in `snapshot-import/`, and while the imported index is being tried the one it replaced waits as `fulc2_db.previous` (and `latch.previous`). See [Import Index Snapshot](#import-index-snapshot).
+A snapshot import keeps its request, download, staged index and state in `snapshot-import/`; while the imported index is being tried the one it replaced waits as `fulc2_db.previous`, and what is no longer wanted goes through `index-trash/` before it is deleted. See [Import Index Snapshot](#import-index-snapshot).
 
 A pending Reindex is an empty `reindex.request` file beside them. `main` removes it before Fulcrum starts, once the index is gone — see [Actions](#actions).
 
@@ -171,15 +171,18 @@ Deletes the address index so Fulcrum rebuilds it from Bitcoin — the in-place r
 
 Replaces the index with a ready-made one instead of building it from Bitcoin. Optional, with no built-in source: the user gives a magnet link, an https `.torrent` URL or an https archive URL (`.tar.zst`, `.tar.gz`, `.tar`), and the archive's SHA-256.
 
-- **What it changes:** writes the request into `snapshot-import/` and restarts Fulcrum. Before Fulcrum starts, the `import` oneshot downloads the archive (aria2 for BitTorrent; curl for https, resuming only when the server supports ranges and starting over when it does not), checks the SHA-256, unpacks it, and checks the `fulc2_db` it holds: only plain files and directories, and a RocksDB `CURRENT` naming a manifest that is there. It then moves the index in use to `fulc2_db.previous`, moves the new one in, and writes `.imported` right after the move.
-- **Until Fulcrum has opened it:** while `.imported` is there the script does not run again. Once Fulcrum logs a `<Controller>` line showing it indexing from the new index, `fulc2_db.previous` and `snapshot-import/` are deleted and a notification says so. If Fulcrum stops before that, the new index is deleted, the previous one is put back and a notification gives Fulcrum's last fatal error. The chain record is forgotten, and the post-sync `db_mem` and the sync notice are reset as for a rebuild.
-- **Disk:** when the archive's size is known (an https `Content-Length` or the `.torrent`), the import refuses to start without room for the rest of it plus a 10 GB reserve. Downloading and unpacking run under a watchdog that stops them, and deletes their files, if free space falls below the reserve.
-- **Failures:** each one ends the run with a notification and leaves the current index in place. A failed download is kept, so running the action again with the same source resumes it; a download marker whose archive has gone starts the download over.
+- **What it changes:** writes the request into `snapshot-import/`; Fulcrum is not restarted. The `importer` daemon (tools image, beside Fulcrum) looks for a request about every 30 seconds and runs the script in `startos/snapshot.ts`: it downloads the archive (aria2 for BitTorrent, reading a `.torrent` only as a torrent, never as a metalink; curl for https, `--proto '=https' --proto-redir '=https'` on every call, resuming only when the server supports ranges and starting over when it does not), checks the SHA-256, unpacks it, and checks the `fulc2_db` it holds: only plain files and directories, and a RocksDB `CURRENT` naming a manifest that is there. The index goes to `snapshot-import/staged` and `.ready` is written.
+- **Untrusted input:** a size from the network (`Content-Length`, the `.torrent`'s length) is used only if it is 1 to 15 digits, and otherwise counts as unknown. A `.torrent` is fetched under the same watchdog, capped at 10 MB, and must be a bencoded dictionary with an `info` key. `.src` and `meta.torrent` live in `snapshot-import/`, outside the `dl/` directory a torrent writes into.
+- **The swap:** once the index is staged and Bitcoin reports `blocks >= headers` (on a node below the snapshot's height, Fulcrum would take the difference for a reorg and undo imported blocks), the importer restarts the service, and the `import-swap` oneshot puts the staged index in place before Fulcrum starts. Every step is a rename recorded by a marker in `snapshot-import/` (`.swapping`, `.trial`, `.rollback`), and anything no longer wanted is renamed into `index-trash/` and deleted last, so a stop at any step is finished on the next start (`startos/snapshotState.ts`; `npm test` stops every operation before each of its steps and checks that a good index survives). A latch file is written with each swap, so Fulcrum undoes the latest block once in case the index was not closed cleanly.
+- **Until Fulcrum has opened it:** once Fulcrum logs a `<Controller>` line showing it indexing from the new index, `fulc2_db.previous` and `snapshot-import/` are deleted and a notification says so. Only an error about the index itself undoes the import: a fatal error while Fulcrum loads its database, an incompatible or corrupt database, or a genesis that is not the node's. Then the previous index is put back, or, on an install that had none, the imported one is deleted and Fulcrum builds from Bitcoin. Any other stop (a Configure value, an out-of-memory kill) leaves the import in place. The chain record is forgotten, and the post-sync `db_mem` and the sync notice are reset as for a rebuild.
+- **Disk:** when the archive's size is known, the import refuses to start without room for the rest of it plus a 10 GB reserve. Downloading, hashing and unpacking run under a watchdog that stops them, and deletes their files, if free space falls below the reserve.
+- **Failures:** each one ends the run with a notification and leaves the current index in place. A failed download is kept, so running the action again with the same source resumes it; a download marker whose archive has gone starts the download over. A SHA-256 mismatch keeps the archive and its computed hash, so a corrected SHA-256 with the same source is checked without downloading or hashing again.
+- **One at a time:** while a request, a staged index or a trial exists, the action refuses another.
 - **Trust:** Fulcrum does not re-verify an imported index, and the action and instructions say so.
 
 ### Cancel Snapshot Import
 
-Stops an import and deletes `snapshot-import/`. If the swap has happened and Fulcrum has not opened the new index yet, the previous index is put back. With Fulcrum running it leaves a `.cancel` marker and restarts, and `main` carries it out before anything else starts; with Fulcrum stopped it does so at once.
+Stops an import and deletes `snapshot-import/`. If the swap has happened and Fulcrum has not opened the new index yet, the previous index is put back, or, with none, the imported one is deleted. With Fulcrum running it leaves a `.cancel` marker: before the swap the importer stops the download or unpack and deletes its files without a restart; after it, the action restarts the service and `import-swap` carries it out before Fulcrum starts. With Fulcrum stopped it does so at once.
 
 ## Tasks
 
@@ -219,7 +222,7 @@ A `primary` failure with no sync progress being logged is the real fault case �
 
 The `main` volume is copied wholesale — `sdk.Backups.ofVolumes('main')` — with the address index excluded.
 
-- **Excluded:** the RocksDB index directories and the lock file, which are derived from the chain and can be very large, `snapshot-import/` and the `.previous` index of an import in progress, so a partial download is never backed up and a restore never starts an import by itself, and any `*.unparseable-*` copy the SDK sets aside of a config file it could not parse.
+- **Excluded:** the RocksDB index directories and the lock file, which are derived from the chain and can be very large, `snapshot-import/`, the `.previous` index of an import in progress and `index-trash/`, so a partial download is never backed up and a restore never starts an import by itself, and any `*.unparseable-*` copy the SDK sets aside of a config file it could not parse.
 - **Included:** `fulcrum.conf`, `banner.txt`, `store.json`, and `chain.json`.
 
 **A restore therefore rebuilds the index from scratch**, which takes as long as the original build did and needs Bitcoin present and synced first. What comes back is the configuration, not the work. Restore init treats the rebuild as a reindex does: `db_mem` goes back to the seeded value if it is exactly the lowered one, and `syncNotified` is cleared, so the rebuild is notified as a first run.
