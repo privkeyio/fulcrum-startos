@@ -64,6 +64,21 @@ Run the **Reindex** action if Fulcrum keeps crashing and its logs report a corru
 - When Fulcrum keeps stopping, **Electrum (SSL)** and **Sync Progress** show its last fatal error instead of "starting".
 - If the Bitcoin node behind the `bitcoind` id is now on another chain than the one the index was built on (the other side of the SHA256/BLAKE2b split at block 961640, or another network), you get a notification and both checks say so. Fulcrum cannot use that index; run **Reindex** to build one from this node.
 
+### Import Index Snapshot
+
+Building the index takes days. **Import Index Snapshot** replaces it with a ready-made one instead: give it a magnet link, the https URL of a `.torrent`, or the https URL of a `.tar.zst`, `.tar.gz` or `.tar` archive, together with the archive's SHA-256. While Fulcrum keeps serving from its current index, the archive is downloaded (Sync Progress shows how much is on disk), checked against the SHA-256, unpacked and checked. Once Bitcoin is synced, Fulcrum restarts, sets the current index aside and starts on the new one. Once Fulcrum has indexed a block from it, the old index is deleted and you get a notification. If Fulcrum cannot open the new index, the old one is put back; if it stops for another reason (a setting, memory), it starts on the new index again, and Cancel Snapshot Import takes you back. If anything fails before the switch you get a notification and the current index is kept; an unfinished download resumes if you run the action again with the same source.
+
+- **Downtime:** Fulcrum is offline only from the switch until it has synced the blocks since the snapshot.
+- **Privacy:** over BitTorrent, every peer and tracker the snapshot comes from sees this server's IP address; over https, that server does.
+- **A mistyped SHA-256** does not cost the download: it is kept, and running the action again with the same source and the right SHA-256 checks it again without downloading it.
+
+- **Trust:** Fulcrum does not re-verify an imported index. A tampered one could show wrong balances and history to every wallet that uses this server. Only import a snapshot from a publisher you trust, take the SHA-256 from a list they signed, and check that signature yourself.
+- **Compatibility:** the archive must hold a `fulc2_db` directory written by this Fulcrum (BLAKE2b) build or an earlier release of it; an earlier header format is converted on the first start. Links and other special files in it are refused.
+- **Disk:** the archive, the unpacked index and, until Fulcrum has opened the new one, the current index all need room at the same time. When the archive's size is known the import checks there is room before it starts, and it always stops, deleting its files, if less than 10 GB would be left.
+- **One at a time:** while an import is under way, a second one is refused until you cancel the first.
+- **Cancel Snapshot Import** stops an import and deletes what it downloaded or unpacked. If the new index is already in place but Fulcrum has not indexed a block from it yet, it puts the previous index back; on a new install with no previous index it deletes the imported one, and Fulcrum builds its index from Bitcoin.
+- Pending imports and their downloads are not included in backups. Nothing is imported by default and the package has no built-in source.
+
 ## Limitations
 
 - Peer discovery and network announcement are disabled; this server does not advertise itself to the Electrum peer-to-peer network.

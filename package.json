@@ -1,5 +1,8 @@
 {
   "name": "fulcrum-startos",
+  "scripts": {
+    "test": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/*.test.ts"
+  },
   "dependencies": {
     "@start9labs/start-sdk": "5.0.1",
     "bitcoin-core-startos": "github:Start9Labs/bitcoin-core-startos#next/32.x"

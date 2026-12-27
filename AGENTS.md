@@ -39,3 +39,4 @@ verified, tried, and decided belongs in the commit message and the PR body.
 - **`peering` and `announce` stay pinned false** — either would advertise this server to the public Electrum network.
 - **Leave Start9's `release.yml`, `tagAndRelease.yml` and `syncNext.yml` out when merging their master.** They publish to Start9's registries on a tag or master push and keep a `next` branch in sync. This fork releases by hand to its own registry.
 - **The bitcoind version range is a Knots-flavor floor, unlike Start9's per-major Core ranges.** Merging Start9's `dependencies.ts` brings back Core lines that never serve extended headers, so keep `>=#knots:...` when resolving it.
+- **`npm test` runs `tests/` with Node's own runner on the TypeScript as is (Node 23.6 or later).** That is why `startos/snapshotState.ts` imports nothing from the SDK: keep the snapshot swap's file operations there, and the StartOS side in `snapshot.ts`.
