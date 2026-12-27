@@ -190,7 +190,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
       text.includes('<Controller>')
     )
       loadingDb = false
-    const fatal = /(?:FATAL: |Caught exception: )\s*(\S[^\n]*)/.exec(text)
+    // Fulcrum writes "FATAL: Caught exception: <what>"; keep only <what>.
+    const fatal = /(?:FATAL: |Caught exception: )+\s*(\S[^\n]*)/.exec(text)
     const aboutIndex =
       /Incompatible database format|databaase corruption|database corruption|Magic bytes mismatch|header format stopped partway|Bitcoind reports genesis hash|Error opening .* database|column famil/.exec(
         text,

@@ -228,9 +228,11 @@ export async function importState(): Promise<ImportState> {
   const phase = (await readFile(snapshot.phase, 'utf8').catch(() => '')).trim()
   if (phase === 'verifying' || phase === 'extracting') return { phase }
   const total = Number(await readFile(snapshot.total, 'utf8').catch(() => ''))
+  // Blocks on disk round up, so a finished download can show a little over its size.
+  const bytes = await bytesOnDisk(snapshot.download)
   return {
     phase: 'downloading',
-    bytes: await bytesOnDisk(snapshot.download),
+    bytes: total > 0 ? Math.min(bytes, total) : bytes,
     total: total > 0 ? total : null,
   }
 }
@@ -295,4 +297,8 @@ export async function nodeSynced(address: string | null): Promise<boolean> {
 }
 
 export const formatBytes = (n: number) =>
-  n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${(n / 1e6).toFixed(0)} MB`
+  n >= 1e9
+    ? `${(n / 1e9).toFixed(1)} GB`
+    : n >= 1e6
+      ? `${(n / 1e6).toFixed(0)} MB`
+      : `${Math.ceil(n / 1e3)} kB`
